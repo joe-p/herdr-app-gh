@@ -30,7 +30,16 @@ import {
   theme,
   window,
 } from "herdr";
-import { copyText, createPr, defaultBranch, diagnostics, loadPrs, note, openExternal } from "./gh.js";
+import {
+  copyText,
+  createPr,
+  currentBranch,
+  defaultBranch,
+  diagnostics,
+  loadPrs,
+  note,
+  openExternal,
+} from "./gh.js";
 import {
   followCheckout,
   prState,
@@ -43,6 +52,10 @@ import {
 const MOD = "gh-prs";
 const CACHE_MS = 60_000;
 const POLL_MS = 60_000;
+// Herdr's own branch trails a `git checkout`, so the panel reads HEAD itself.
+// Locally that is a few milliseconds; over ssh it is a round trip.
+const BRANCH_MS = 2_000;
+const REMOTE_BRANCH_MS = 30_000;
 
 /** Shared by the panel copy and the palette popup copy. */
 const cache = new Map();
@@ -53,17 +66,19 @@ const message = (error) => String(error?.message ?? error ?? "Something went wro
  *  copy: a panel with the keyboard keeps showing what it was showing. */
 let seen = null;
 
-/** The folder, machine and branch the focused terminal is looking at. */
+/** The folder and machine the focused terminal is looking at. */
 function location() {
   const active = focused();
   const all = spaces();
   const space = all.find((s) => s.id === active?.space) ?? all.find((s) => s.active) ?? null;
   const next = followCheckout({ space, focused: active, panes: panes(), seen });
   if (next.terminal) seen = next;
-  return { cwd: next.cwd, on: next.on, branch: next.branch };
+  return { cwd: next.cwd, on: next.on };
 }
 
-const locationKey = (loc) => JSON.stringify([loc.on ?? null, loc.cwd ?? null, loc.branch ?? null]);
+/** The branch is not part of this: it changes in place (a checkout) and the
+ *  branch poll reloads what it shows. */
+const locationKey = (loc) => JSON.stringify([loc.on ?? null, loc.cwd ?? null]);
 
 function findMod(node, name) {
   if (!node || typeof node !== "object") return null;
@@ -196,6 +211,8 @@ export default class PullRequests extends View {
     this.active = window()?.visible !== false;
     this.wasShown = this.shown();
     this.retryAt = 0;
+    this.branchAt = 0;
+    this.branchPoll = false;
     this.debug = false;
     this.form = null;
     if (checking()) return;
@@ -305,6 +322,8 @@ export default class PullRequests extends View {
       this.context = next;
       // A half-written pull request belongs to the branch it was started on.
       this.closeForm();
+      // A checkout may have happened while the panel was elsewhere.
+      this.branchAt = 0;
       const hit = cache.get(next.key);
       if (hit) {
         this.data = hit.data;
@@ -324,8 +343,44 @@ export default class PullRequests extends View {
     this.active = visible;
     if (!visible || !shown || this.loading || Date.now() < this.retryAt) return;
 
+    this.pollBranch(cx);
+
     const age = Date.now() - (this.data?.at ?? 0);
     if (age >= POLL_MS || ((!wasActive || !wasShown) && age > 10_000)) this.refresh(cx);
+  }
+
+  /** Herdr's own branch (panes(), spaces()) trails a `git checkout` by up to
+   *  half a minute, so read HEAD here and reload when it moved. This is what
+   *  makes the panel follow a checkout while it is sitting open. */
+  pollBranch(cx) {
+    if (this.branchPoll || this.loading) return;
+    const context = this.context;
+    if (!context?.cwd) return;
+    const interval = context.on ? REMOTE_BRANCH_MS : BRANCH_MS;
+    if (Date.now() - this.branchAt < interval) return;
+    this.branchPoll = true;
+    this.branchAt = Date.now();
+    cx.spawn(async (cx) => {
+      let branch = null;
+      let failed = false;
+      try {
+        branch = await currentBranch(context.cwd, context.on);
+      } catch {
+        failed = true;
+      }
+      this.branchPoll = false;
+      if (failed) {
+        // Out of reach: keep what is shown and ask again at the slower pace.
+        this.branchAt = Date.now() + REMOTE_BRANCH_MS;
+        return;
+      }
+      const same = this.context?.cwd === context.cwd && this.context?.on === context.on;
+      if (!same || branch === (this.data?.branch ?? null)) return;
+      this.closeForm(cx);
+      if (this.dataKey) cache.delete(this.dataKey);
+      this.refresh(cx, true);
+      cx.notify();
+    });
   }
 
   async openPr(pr) {
@@ -515,6 +570,7 @@ export default class PullRequests extends View {
     const next = this.contextNow();
     if (!this.context || next.key !== this.context.key) {
       this.context = next;
+      this.branchAt = 0;
       const hit = cache.get(next.key);
       if (hit) {
         this.data = hit.data;
@@ -553,7 +609,7 @@ export default class PullRequests extends View {
   header(t, cx) {
     const data = this.data;
     const remote = data?.remote;
-    const branch = data?.branch ?? this.context?.branch;
+    const branch = data?.branch;
     return h_flex()
       .h(52)
       .flex_none()

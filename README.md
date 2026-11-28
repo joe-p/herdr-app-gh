@@ -4,9 +4,10 @@ A Herdr mod: a right-side panel with the pull requests for the repo and branch
 in the terminal you're looking at.
 
 - **Follows the focused terminal** — switch tabs or spaces and the list follows
-  that folder, machine and branch, even after a `git checkout`. It reads the
-  branch the terminal is on, not another terminal's, and clicking into the panel
-  keeps the terminal it was following.
+  that folder, machine and branch. The branch is read from the checkout itself,
+  so a `git checkout` shows up in a couple of seconds (Herdr's own branch can
+  trail one by half a minute), and clicking into the panel keeps the terminal it
+  was following.
 - **Current branch first** — the branch's PR is pinned above the repo's open
   PRs. If it has no open PR, a merged or closed one is shown instead.
 - **Read-only, bar one button** — click a row to open it in the browser, or
@@ -62,7 +63,8 @@ without the panel or key.
 - **Click a row** — open the PR on github.com.
 - **⧉** — copy the PR link.
 - **↻** — refresh now. The panel also refreshes when the repo or branch
-  changes, and once a minute while it is visible.
+  changes — a checkout is noticed within a couple of seconds — and once a minute
+  while it is visible.
 - **×** — hide the panel.
 - **Create** — when the current branch has no PR, compose it in the panel:
   title, body, base branch and a draft toggle. It runs `gh pr create` in the

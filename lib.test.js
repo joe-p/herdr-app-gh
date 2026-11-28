@@ -227,7 +227,7 @@ describe("creating a pull request", () => {
 });
 
 describe("followCheckout", () => {
-  const space = { id: "s1", folder: "/start", machine: null, branch: "start-branch" };
+  const space = { id: "s1", folder: "/start", machine: null };
   const pane = (over) => ({
     pane: "p1",
     terminal: "t1",
@@ -245,18 +245,17 @@ describe("followCheckout", () => {
     ...over,
   });
 
-  test("follows the focused terminal's folder, branch and machine", () => {
+  test("follows the focused terminal's folder and machine", () => {
     expect(followCheckout({ space, focused: focusedTerminal(), panes: [pane()] })).toEqual({
       space: "s1",
       tab: "tab1",
       terminal: "t1",
       cwd: "/repo",
       on: null,
-      branch: "feat/x",
     });
   });
 
-  test("a layout terminal block has no pane: its branch comes from that terminal", () => {
+  test("a layout terminal block has no pane: its folder comes from that terminal", () => {
     const focused = focusedTerminal({ pane: null, terminal: "t2", cwd: "/worktree" });
     const panes = [
       // The terminal this space shows first is another one, and another branch.
@@ -269,7 +268,6 @@ describe("followCheckout", () => {
       terminal: "t2",
       cwd: "/worktree",
       on: null,
-      branch: "fix/y",
     });
   });
 
@@ -284,14 +282,7 @@ describe("followCheckout", () => {
   });
 
   test("a focused mod pane keeps the terminal the panel was on", () => {
-    const seen = {
-      space: "s1",
-      tab: "tab1",
-      terminal: "t1",
-      cwd: "/repo",
-      on: null,
-      branch: "feat/x",
-    };
+    const seen = { space: "s1", tab: "tab1", terminal: "t1", cwd: "/repo", on: null };
     const focused = { space: "s1", tab: "tab1", pane: "mod1", terminal: null, cwd: null };
     const panes = [pane(), { pane: "mod1", mod: "gh-prs", tab: "tab1", cwd: null, branch: null }];
     expect(followCheckout({ space, focused, panes, seen })).toBe(seen);
@@ -310,22 +301,14 @@ describe("followCheckout", () => {
       terminal: "t2",
       cwd: "/repo",
       on: null,
-      branch: "fix/y",
     });
   });
 
   test("a seen terminal in another tab does not answer for this one", () => {
-    const seen = {
-      space: "s1",
-      tab: "tab1",
-      terminal: "t1",
-      cwd: "/repo",
-      on: null,
-      branch: "feat/x",
-    };
+    const seen = { space: "s1", tab: "tab1", terminal: "t1", cwd: "/repo", on: null };
     const focused = { space: "s1", tab: "tab2", pane: null, terminal: null, cwd: null };
     const panes = [pane({ pane: "p2", terminal: "t2", tab: "tab2", branch: "fix/y" })];
-    expect(followCheckout({ space, focused, panes, seen }).branch).toBe("fix/y");
+    expect(followCheckout({ space, focused, panes, seen }).cwd).toBe("/repo");
   });
 
   test("with no terminal and no tab, falls back to the space's folder", () => {
@@ -335,7 +318,6 @@ describe("followCheckout", () => {
       terminal: null,
       cwd: "/start",
       on: null,
-      branch: null,
     });
   });
 });
