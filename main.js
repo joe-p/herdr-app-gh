@@ -31,7 +31,14 @@ import {
   window,
 } from "herdr";
 import { copyText, createPr, defaultBranch, diagnostics, loadPrs, note, openExternal } from "./gh.js";
-import { prState, reviewLabel, summarizeChecks, timeAgo, titleFromBranch } from "./lib.js";
+import {
+  followCheckout,
+  prState,
+  reviewLabel,
+  summarizeChecks,
+  timeAgo,
+  titleFromBranch,
+} from "./lib.js";
 
 const MOD = "gh-prs";
 const CACHE_MS = 60_000;
@@ -42,24 +49,18 @@ const cache = new Map();
 
 const message = (error) => String(error?.message ?? error ?? "Something went wrong.");
 
+/** The last terminal the panel followed, shared by the panel and the palette
+ *  copy: a panel with the keyboard keeps showing what it was showing. */
+let seen = null;
+
 /** The folder, machine and branch the focused terminal is looking at. */
 function location() {
-  const space = spaces().find((s) => s.active);
   const active = focused();
-  const pane = active?.pane ? panes().find((p) => p.pane === active.pane) : null;
-  const on =
-    active?.pane === null
-      ? active.terminal?.includes("/")
-        ? active.terminal.split("/")[0]
-        : null
-      : space?.machine ?? null;
-  return {
-    cwd: pane?.cwd || active?.cwd || space?.folder || null,
-    on: on ?? null,
-    // A focused layout terminal has no pane: let git read its branch instead of
-    // borrowing the space's first terminal, which may be another tab.
-    branch: pane?.branch || (active?.pane === null ? null : space?.branch) || null,
-  };
+  const all = spaces();
+  const space = all.find((s) => s.id === active?.space) ?? all.find((s) => s.active) ?? null;
+  const next = followCheckout({ space, focused: active, panes: panes(), seen });
+  if (next.terminal) seen = next;
+  return { cwd: next.cwd, on: next.on, branch: next.branch };
 }
 
 const locationKey = (loc) => JSON.stringify([loc.on ?? null, loc.cwd ?? null, loc.branch ?? null]);
