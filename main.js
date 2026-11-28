@@ -599,7 +599,7 @@ export default class PullRequests extends View {
               ),
           ),
       )
-      .child(iconButton(t, "gh-prs-refresh", "↻", () => this.refresh(cx, true)))
+      .child(iconButton(t, "gh-prs-refresh", "↻", (_event, cx) => this.refresh(cx, true)))
       .when(this.canDismiss(), (el) =>
         el.child(iconButton(t, "gh-prs-close", "×", () => this.dismiss())),
       );
@@ -609,7 +609,7 @@ export default class PullRequests extends View {
     if (this.form) return this.formView(t, cx);
     if (!this.data) {
       if (this.loading) return this.loadingState(t);
-      if (this.error) return this.errorState(t, cx);
+      if (this.error) return this.errorState(t);
       return this.loadingState(t);
     }
 
@@ -775,9 +775,13 @@ export default class PullRequests extends View {
           .child(
             form.busy
               ? disabledButton(t, "gh-prs-create-send", "Creating…", "Talking to GitHub…")
-              : textButton(t, "gh-prs-create-send", "Create pull request", () => this.submitForm(cx)),
+              : textButton(t, "gh-prs-create-send", "Create pull request", (_event, cx) =>
+                  this.submitForm(cx),
+                ),
           )
-          .child(plainButton(t, "gh-prs-create-cancel", "Cancel", () => this.closeForm(cx)))
+          .child(
+            plainButton(t, "gh-prs-create-cancel", "Cancel", (_event, cx) => this.closeForm(cx)),
+          )
           .child(div().flex_1())
           .child(
             div()
@@ -805,7 +809,7 @@ export default class PullRequests extends View {
     const blocker = this.createBlocker();
     const action =
       blocker === null
-        ? textButton(t, "gh-prs-create", "Create", () => this.openForm(cx))
+        ? textButton(t, "gh-prs-create", "Create", (_event, cx) => this.openForm(cx))
         : disabledButton(t, "gh-prs-create", "Create", blocker);
     return h_flex()
       .mx(2)
@@ -905,7 +909,9 @@ export default class PullRequests extends View {
       .child(div().text_size(11.5).child("Loading pull requests…"));
   }
 
-  errorState(t, cx) {
+  errorState(t) {
+    // Handlers must notify with the cx they are called with, never a render's.
+    const retry = (_event, cx) => this.refresh(cx, true);
     const kind = this.error?.kind ?? "other";
     const info = {
       "missing-gh": {
@@ -931,12 +937,12 @@ export default class PullRequests extends View {
       "rate-limit": {
         title: "GitHub rate limit reached",
         body: "Wait a few minutes, then refresh.",
-        action: ["Retry", () => this.refresh(cx, true)],
+        action: ["Retry", retry],
       },
       network: {
         title: "Could not reach GitHub",
         body: "Check your connection, then refresh.",
-        action: ["Retry", () => this.refresh(cx, true)],
+        action: ["Retry", retry],
       },
       location: {
         title: "No active folder",
@@ -946,12 +952,12 @@ export default class PullRequests extends View {
       machine: {
         title: "Machine unreachable",
         body: "Herdr could not run git on the space's machine. Check the connection.",
-        action: ["Retry", () => this.refresh(cx, true)],
+        action: ["Retry", retry],
       },
       other: {
         title: "Could not load pull requests",
         body: this.error?.message ?? "The GitHub CLI failed.",
-        action: ["Retry", () => this.refresh(cx, true)],
+        action: ["Retry", retry],
       },
     }[kind] ?? null;
 
@@ -1066,7 +1072,7 @@ export default class PullRequests extends View {
           .text_color(t.blocked)
           .hover((s) => s.bg(t.hover))
           .on_mouse_down("left", (_event, cx) => cx.stop_propagation())
-          .on_click(() => this.refresh(cx, true))
+          .on_click((_event, cx) => this.refresh(cx, true))
           .child("Retry"),
       );
   }
