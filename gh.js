@@ -4,7 +4,15 @@
 // that does not touch GitHub or need an account.
 
 import { appHome, exec, home, readTextFile, window, writeTextFile } from "herdr";
-import { choosePrs, classifyGhFailure, ghPathFrom, parseRemoteConfig, pickRemote } from "./lib.js";
+import {
+  choosePrs,
+  classifyGhFailure,
+  createPrArgs,
+  createdPrUrl,
+  ghPathFrom,
+  parseRemoteConfig,
+  pickRemote,
+} from "./lib.js";
 
 const FIELDS = [
   "number",
@@ -319,11 +327,13 @@ async function resolveBranch(cwd, on, live) {
 }
 
 /**
+ * Runs gh and hands back its result, whatever it printed. Errors become
+ * GhErrors the panel can render.
  * @param {string[]} args
- * @param {boolean} retried
- * @returns {Promise<any[]>}
+ * @param {{ cwd?: string, timeout?: number, purpose?: "list" | "create" }} [options]
+ * @param {boolean} [retried]
  */
-async function gh(args, retried = false) {
+async function ghExec(args, options = {}, retried = false) {
   const command = await resolveGh();
   if (!command) {
     throw new GhError(
@@ -337,14 +347,17 @@ async function gh(args, retried = false) {
   let result;
   try {
     // No `on`: this is the entire point. gh and its login live here.
-    result = await exec(command, args, { timeout: GH_TIMEOUT });
+    result = await exec(command, args, {
+      cwd: options.cwd,
+      timeout: options.timeout ?? GH_TIMEOUT,
+    });
     log(`gh exit ${result.code}`);
   } catch (error) {
     const detail = textOf(error);
     if (!retried && ghExecutable !== "gh" && /no such file|not found|enoent/i.test(detail)) {
       // A version-pinned mise path can disappear after an upgrade: find it again.
       ghExecutable = null;
-      return gh(args, true);
+      return ghExec(args, options, true);
     }
     if (/timed out|timeout/i.test(detail)) {
       throw new GhError("network", "The GitHub CLI timed out.", detail);
@@ -359,9 +372,17 @@ async function gh(args, retried = false) {
     const detail = `${result.stderr ?? ""}\n${result.stdout ?? ""}`.trim();
     log(`gh failed: ${detail.slice(0, 300)}`);
     const kind = classifyGhFailure(detail);
-    throw new GhError(kind, ghMessage(kind), detail);
+    throw new GhError(kind, ghMessage(kind, options.purpose), detail);
   }
+  return result;
+}
 
+/**
+ * @param {string[]} args
+ * @returns {Promise<any[]>}
+ */
+async function gh(args) {
+  const result = await ghExec(args);
   try {
     const value = JSON.parse(result.stdout || "[]");
     if (!Array.isArray(value)) throw new Error("expected a list");
@@ -371,8 +392,11 @@ async function gh(args, retried = false) {
   }
 }
 
-/** @param {string} kind */
-function ghMessage(kind) {
+/**
+ * @param {string} kind
+ * @param {"list" | "create"} [purpose]
+ */
+function ghMessage(kind, purpose = "list") {
   switch (kind) {
     case "auth":
       return "The GitHub CLI is not signed in on this machine.";
@@ -384,8 +408,12 @@ function ghMessage(kind) {
       return "This folder is not a git repository.";
     case "no-remote":
       return "This repository has no GitHub remote.";
+    case "not-pushed":
+      return "The branch has to be on GitHub before it can become a pull request.";
     default:
-      return "The GitHub CLI could not list pull requests.";
+      return purpose === "create"
+        ? "Could not create the pull request."
+        : "The GitHub CLI could not list pull requests.";
   }
 }
 
@@ -422,6 +450,58 @@ async function loadPrsInner(location) {
     at: Date.now(),
     machine: location.on ?? null,
   };
+}
+
+const baseBranches = new Map();
+
+/**
+ * The repo's default branch, asked once per repo. Failing is fine: the form
+ * leaves the base empty and gh picks the default itself.
+ * @param {import("./lib.js").Remote} remote
+ */
+export async function defaultBranch(remote) {
+  if (!remote?.repoArg) return null;
+  const hit = baseBranches.get(remote.repoArg);
+  if (hit && Date.now() - hit.at < REPO_TTL) return hit.name;
+  try {
+    const result = await ghExec([
+      "repo",
+      "view",
+      remote.repoArg,
+      "--json",
+      "defaultBranchRef",
+      "--jq",
+      ".defaultBranchRef.name",
+    ]);
+    const name = result.stdout.trim();
+    if (!name) return null;
+    baseBranches.set(remote.repoArg, { name, at: Date.now() });
+    return name;
+  } catch (error) {
+    log(`default branch: ${textOf(error).slice(0, 200)}`);
+    return null;
+  }
+}
+
+/**
+ * Creates the pull request with the checkout the panel is looking at, so gh's
+ * usual branch/remote rules apply and nothing is guessed from a URL.
+ * @param {{ cwd: string, remote: import("./lib.js").Remote, base?: string | null, title: string, body?: string, draft?: boolean }} input
+ * @returns {Promise<{ url: string, number: number | null }>}
+ */
+export async function createPr(input) {
+  const args = createPrArgs(input);
+  const result = await ghExec(args, { cwd: input.cwd, timeout: 60_000, purpose: "create" });
+  const url = createdPrUrl(result.stdout);
+  if (!url) {
+    throw new GhError(
+      "other",
+      "GitHub did not return the new pull request.",
+      `${result.stdout ?? ""}${result.stderr ?? ""}`.trim().slice(0, 300),
+    );
+  }
+  log(`created ${url}`);
+  return { url, number: Number(/\/pull\/(\d+)/.exec(url)?.[1]) || null };
 }
 
 export async function loadPrs(location) {

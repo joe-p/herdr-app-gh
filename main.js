@@ -8,7 +8,14 @@
 // layout.toggle) or as a popup from the command palette (mod.open).
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import {
+  v_flex,
+  h_flex,
+  Input,
+  InputState,
+  Textarea,
+  TextareaState,
+} from "gpui-base";
 import {
   checking,
   closeOverlay,
@@ -23,8 +30,8 @@ import {
   theme,
   window,
 } from "herdr";
-import { copyText, diagnostics, loadPrs, note, openExternal } from "./gh.js";
-import { compareUrl, prState, reviewLabel, summarizeChecks, timeAgo } from "./lib.js";
+import { copyText, createPr, defaultBranch, diagnostics, loadPrs, note, openExternal } from "./gh.js";
+import { prState, reviewLabel, summarizeChecks, timeAgo, titleFromBranch } from "./lib.js";
 
 const MOD = "gh-prs";
 const CACHE_MS = 60_000;
@@ -123,6 +130,40 @@ function iconButton(t, id, glyph, on) {
     .child(glyph);
 }
 
+/** A quiet button beside a primary one. */
+function plainButton(t, id, label, on) {
+  return h_flex()
+    .id(id)
+    .h(26)
+    .flex_none()
+    .px(9)
+    .items_center()
+    .rounded(6)
+    .cursor_pointer()
+    .text_size(11)
+    .text_color(t.muted)
+    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+    .on_mouse_down("left", (_event, cx) => cx.stop_propagation())
+    .on_click(on)
+    .child(label);
+}
+
+/** A primary button that explains, on hover, why it does nothing. */
+function disabledButton(t, id, label, reason) {
+  return h_flex()
+    .id(id)
+    .h(26)
+    .flex_none()
+    .px(9)
+    .items_center()
+    .rounded(6)
+    .text_size(11)
+    .bg(t.raised)
+    .text_color(t.dim)
+    .tooltip(reason)
+    .child(label);
+}
+
 function textButton(t, id, label, on) {
   return h_flex()
     .id(id)
@@ -155,6 +196,7 @@ export default class PullRequests extends View {
     this.wasShown = this.shown();
     this.retryAt = 0;
     this.debug = false;
+    this.form = null;
     if (checking()) return;
     note("panel init: gh-prs diagnostics build 2");
     this.refresh(cx);
@@ -260,6 +302,8 @@ export default class PullRequests extends View {
     const next = this.contextNow();
     if (!this.context || next.key !== this.context.key) {
       this.context = next;
+      // A half-written pull request belongs to the branch it was started on.
+      this.closeForm();
       const hit = cache.get(next.key);
       if (hit) {
         this.data = hit.data;
@@ -310,12 +354,136 @@ export default class PullRequests extends View {
     }
   }
 
-  createPr() {
-    const url = compareUrl(this.data?.remote, this.data?.branch);
-    if (!url) return;
-    openExternal(url).catch((error) =>
-      notify({ title: "Could not open GitHub", body: message(error), level: "error" }),
-    );
+  /** Why the branch cannot become a pull request from here, or null. */
+  createBlocker() {
+    if (!this.data) return "Nothing loaded yet.";
+    if (!this.data.branch) return "This checkout is not on a branch.";
+    if (this.data.machine)
+      return `gh creates pull requests from a checkout on this machine. This repo lives on ${this.data.machine}, so push the branch there and open the pull request on GitHub.`;
+    return null;
+  }
+
+  /**
+   * The form owns retained input state, so it is built here — never in render.
+   * Base starts at the branch PR's base, else the repo's default branch.
+   */
+  openForm(cx) {
+    if (this.form || this.createBlocker()) return;
+    const data = this.data;
+    const cwd = location().cwd;
+    if (!cwd) return;
+    const base = data.pinned?.baseRefName ?? "";
+    const form = {
+      cwd,
+      branch: data.branch,
+      remote: data.remote,
+      base,
+      draft: false,
+      busy: false,
+      error: null,
+      loadingBase: !base,
+      title: InputState.new({ value: titleFromBranch(data.branch), placeholder: "Pull request title" }),
+      baseField: InputState.new({ value: base, placeholder: "base branch" }),
+      body: TextareaState.new({ placeholder: "What changed, and why (optional)", rows: 6 }),
+    };
+    form.title.on("submit", (_event, _cx) => form.body.focus());
+    form.baseField.on("submit", (_event, _cx) => form.body.focus());
+    form.baseField.on("change", (_event, cx) => {
+      form.base = form.baseField.value().trim();
+      form.error = null;
+      cx.notify();
+    });
+    form.body.on("submit", (_event, cx) => this.submitForm(cx));
+    this.form = form;
+    cx.notify();
+    cx.timer.after(50, () => this.form?.title.focus());
+    if (base) return;
+    cx.spawn(async (cx) => {
+      let name = null;
+      try {
+        name = await defaultBranch(data.remote);
+      } catch {
+        // gh picks the default itself when the field is left empty.
+      }
+      if (this.form !== form) return;
+      form.loadingBase = false;
+      if (name && !form.baseField.value().trim()) {
+        form.base = name;
+        form.baseField.set_value(name);
+      }
+      cx.notify();
+    });
+  }
+
+  closeForm(cx) {
+    const form = this.form;
+    this.form = null;
+    for (const state of [form?.title, form?.baseField, form?.body]) {
+      try {
+        state?.release();
+      } catch {
+        // Already freed; nothing to do.
+      }
+    }
+    if (cx) cx.notify();
+  }
+
+  submitForm(cx) {
+    const form = this.form;
+    if (!form || form.busy) return;
+    const title = form.title.value().trim();
+    const base = form.baseField.value().trim();
+    if (!title) {
+      form.error = "Add a title first.";
+      form.title.focus();
+      cx.notify();
+      return;
+    }
+    if (!base) {
+      form.error = form.loadingBase
+        ? "Still looking up the default branch. Give it a moment, or type one."
+        : "Add the branch this should merge into.";
+      form.baseField.focus();
+      cx.notify();
+      return;
+    }
+    form.busy = true;
+    form.error = null;
+    cx.notify();
+    const body = form.body.value();
+    const draft = form.draft;
+    cx.spawn(async (cx) => {
+      try {
+        const created = await createPr({
+          cwd: form.cwd,
+          remote: form.remote,
+          base,
+          title,
+          body,
+          draft,
+        });
+        if (this.form === form) this.closeForm();
+        cache.delete(this.dataKey);
+        notify({
+          title: `Created pull request${created.number ? ` #${created.number}` : ""}`,
+          body: title,
+          level: "success",
+          timeout: 4000,
+        });
+        this.refresh(cx, true);
+        cx.notify();
+      } catch (error) {
+        if (this.form !== form) return;
+        form.busy = false;
+        // The first stderr line is often a warning; the failure itself is below it.
+        const detail = String(error?.detail ?? "")
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line && !/^warning:/i.test(line))[0];
+        form.error = `${message(error)}${detail ? ` ${detail.slice(0, 200)}` : ""}`;
+        cx.notify();
+      }
+    });
   }
 
   signIn() {
@@ -438,6 +606,7 @@ export default class PullRequests extends View {
   }
 
   body(t, cx) {
+    if (this.form) return this.formView(t, cx);
     if (!this.data) {
       if (this.loading) return this.loadingState(t);
       if (this.error) return this.errorState(t, cx);
@@ -448,7 +617,7 @@ export default class PullRequests extends View {
     const rows = [];
     if (data.branch) {
       rows.push(this.sectionLabel(t, "CURRENT BRANCH"));
-      rows.push(data.pinned ? this.prRow(data.pinned, t, true, cx) : this.noBranchPr(t));
+      rows.push(data.pinned ? this.prRow(data.pinned, t, true, cx) : this.noBranchPr(t, cx));
     }
     rows.push(
       this.sectionLabel(
@@ -476,6 +645,151 @@ export default class PullRequests extends View {
       );
   }
 
+  /** The compose form that replaces the list until it is sent or cancelled. */
+  formView(t, cx) {
+    const form = this.form;
+    const label = (text) =>
+      div().text_size(9.5).font_semibold().text_color(t.dim).child(text);
+    const field = (text, input) =>
+      v_flex()
+        .w_full()
+        .gap(4)
+        .child(label(text))
+        .child(
+          input
+            .w_full()
+            .h(30)
+            .px(8)
+            .rounded(6)
+            .border_1()
+            .border_color(t.input)
+            .bg(t.background)
+            .text_size(12.5)
+            .text_color(t.foreground),
+        );
+    const draftColor = form.draft ? t.accent : t.muted;
+    return v_flex()
+      .id("gh-prs-form")
+      .flex_1()
+      .min_h(0)
+      .child(
+        // The fields scroll; the send row stays put however short the panel is.
+        v_flex()
+          .flex_1()
+          .min_h(0)
+          .overflow_y_scrollbar()
+          .p(12)
+          .gap(10)
+          .child(field("TITLE", Input.new(form.title)))
+          .child(
+            h_flex()
+              .gap(8)
+              .items_end()
+              .child(
+                v_flex()
+                  .w(150)
+                  .gap(4)
+                  .child(label("BASE"))
+                  .child(
+                    Input.new(form.baseField)
+                      .w_full()
+                      .h(30)
+                      .px(8)
+                      .rounded(6)
+                      .border_1()
+                      .border_color(t.input)
+                      .bg(t.background)
+                      .text_size(12.5)
+                      .text_color(t.foreground),
+                  ),
+              )
+              .child(
+                h_flex()
+                  .id("gh-prs-create-draft")
+                  .h(30)
+                  .flex_none()
+                  .px(9)
+                  .gap(5)
+                  .items_center()
+                  .rounded(6)
+                  .border_1()
+                  .border_color(form.draft ? t.accent : t.input)
+                  .cursor_pointer()
+                  .text_size(11)
+                  .text_color(draftColor)
+                  .hover((s) => s.bg(t.hover))
+                  .on_mouse_down("left", (_event, cx) => cx.stop_propagation())
+                  .on_click((_event, cx) => {
+                    form.draft = !form.draft;
+                    cx.notify();
+                  })
+                  .child(form.draft ? "✓" : "")
+                  .child("Draft"),
+              )
+              .child(div().flex_1())
+              .when(form.loadingBase, (el) =>
+                el.child(div().text_size(9.5).text_color(t.dim).child("finding default branch…")),
+              ),
+          )
+          .child(
+            v_flex()
+              .gap(4)
+              .child(label("BODY"))
+              .child(
+                Textarea.new(form.body)
+                  .w_full()
+                  .h(170)
+                  .p(8)
+                  .rounded(6)
+                  .border_1()
+                  .border_color(t.input)
+                  .bg(t.background)
+                  .text_size(12)
+                  .text_color(t.foreground),
+              ),
+          )
+      )
+      .when(Boolean(form.error), (el) =>
+        el.child(
+          div()
+            .flex_none()
+            .mx(12)
+            .mb(9)
+            .p(8)
+            .rounded(6)
+            .text_size(10.5)
+            .text_color(t.blocked)
+            .bg(t.blocked + "18")
+            .child(form.error),
+        ),
+      )
+      .child(
+        h_flex()
+          .flex_none()
+          .px(12)
+          .py(9)
+          .gap(6)
+          .items_center()
+          .border_t(1)
+          .border_color(t.border)
+          .child(
+            form.busy
+              ? disabledButton(t, "gh-prs-create-send", "Creating…", "Talking to GitHub…")
+              : textButton(t, "gh-prs-create-send", "Create pull request", () => this.submitForm(cx)),
+          )
+          .child(plainButton(t, "gh-prs-create-cancel", "Cancel", () => this.closeForm(cx)))
+          .child(div().flex_1())
+          .child(
+            div()
+              .min_w(0)
+              .truncate()
+              .text_size(9.5)
+              .text_color(t.dim)
+              .child(`${form.branch} → ${form.base || "default"}`),
+          ),
+      );
+  }
+
   sectionLabel(t, label) {
     return h_flex()
       .px(6)
@@ -487,7 +801,12 @@ export default class PullRequests extends View {
       .child(label);
   }
 
-  noBranchPr(t) {
+  noBranchPr(t, cx) {
+    const blocker = this.createBlocker();
+    const action =
+      blocker === null
+        ? textButton(t, "gh-prs-create", "Create", () => this.openForm(cx))
+        : disabledButton(t, "gh-prs-create", "Create", blocker);
     return h_flex()
       .mx(2)
       .p(10)
@@ -504,7 +823,7 @@ export default class PullRequests extends View {
           .text_color(t.muted)
           .child(`No pull request for ${this.data?.branch ?? "this branch"}`),
       )
-      .child(textButton(t, "gh-prs-create", "Create", () => this.createPr()));
+      .child(action);
   }
 
   prRow(pr, t, pinned, cx) {
