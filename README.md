@@ -7,8 +7,9 @@ in the terminal you're looking at.
   that folder, machine and branch.
 - **Current branch first** — the branch's PR is pinned above the repo's open
   PRs. If it has no open PR, a merged or closed one is shown instead.
-- **Read-only** — click a row to open it in the browser, or copy its link. It
-  never checks out, merges or comments.
+- **Read-only, bar one button** — click a row to open it in the browser, or
+  copy its link. The only thing it writes is a pull request for the current
+  branch, made in the panel. It never checks out, merges or comments.
 - **Auth stays local** — every `gh` call runs on the machine running Herdr,
   with that machine's GitHub login. A remote space only pays for an
   unauthenticated `git` read of its remote URL and branch.
@@ -61,7 +62,16 @@ without the panel or key.
 - **↻** — refresh now. The panel also refreshes when the repo or branch
   changes, and once a minute while it is visible.
 - **×** — hide the panel.
-- **Create** — when the current branch has no PR, open GitHub's compare page.
+- **Create** — when the current branch has no PR, compose it in the panel:
+  title, body, base branch and a draft toggle. It runs `gh pr create` in the
+  focused terminal's checkout, then refreshes and pins the new PR. Nothing
+  leaves Herdr, and the branch is pushed by `gh` if GitHub does not have it
+  yet. Title starts as the branch name; base starts as the branch PR's base or
+  the repo's default branch.
+
+  Create is disabled, with the reason on hover, when the checkout is not on
+  this machine: a remote space's branch lives on that machine, so `gh` here
+  cannot read it. Push there and open the pull request on GitHub instead.
 
 ### When something is missing
 
@@ -84,7 +94,9 @@ machine.
 
 - GitHub only (github.com or a GitHub Enterprise host).
 - At most 100 open PRs per repo; the footer says when the list is capped.
-- No checkout, merge, review or comment actions.
+- No checkout, merge, review or comment actions — and no editing a PR once it
+  exists.
+- Creating needs the branch's checkout on the machine running Herdr.
 - The remote machine must be reachable for its git remote and branch; if it
   isn't, the panel shows a machine error instead of stale PRs.
 

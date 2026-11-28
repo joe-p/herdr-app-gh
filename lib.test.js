@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import {
   choosePrs,
   classifyGhFailure,
-  compareUrl,
+  createPrArgs,
+  createdPrUrl,
   ghPathFrom,
   parseRemoteConfig,
   parseRemoteUrl,
@@ -11,6 +12,7 @@ import {
   reviewLabel,
   summarizeChecks,
   timeAgo,
+  titleFromBranch,
 } from "./lib.js";
 
 describe("parseRemoteUrl", () => {
@@ -147,19 +149,7 @@ describe("choosePrs", () => {
   });
 });
 
-describe("links and labels", () => {
-  const remote = parseRemoteUrl("git@github.com:owner/repo.git");
-
-  test("compare URL encodes the branch", () => {
-    expect(compareUrl(remote, "feature/foo")).toBe(
-      "https://github.com/owner/repo/compare/feature/foo?expand=1",
-    );
-    expect(compareUrl(remote, "fix#1")).toBe(
-      "https://github.com/owner/repo/compare/fix%231?expand=1",
-    );
-    expect(compareUrl(remote, null)).toBe("https://github.com/owner/repo/pulls");
-  });
-
+describe("labels and paths", () => {
   test("timeAgo rounds sensibly", () => {
     const now = Date.parse("2026-01-10T12:00:00Z");
     expect(timeAgo("2026-01-10T11:59:50Z", now)).toBe("now");
@@ -190,6 +180,47 @@ describe("links and labels", () => {
     expect(classifyGhFailure("none of the git remotes configured for this repository")).toBe(
       "no-remote",
     );
+    expect(classifyGhFailure("You must first push the current branch to a remote")).toBe(
+      "not-pushed",
+    );
     expect(classifyGhFailure("something else")).toBe("other");
+  });
+});
+
+describe("creating a pull request", () => {
+  const remote = parseRemoteUrl("git@github.com:owner/repo.git");
+
+  test("titleFromBranch uses the last path part", () => {
+    expect(titleFromBranch("feat/create_pr")).toBe("Create pr");
+    expect(titleFromBranch("fix-typo")).toBe("Fix typo");
+    expect(titleFromBranch("HEAD")).toBe("");
+    expect(titleFromBranch("")).toBe("");
+  });
+
+  test("createPrArgs is non-interactive and leaves the head to the checkout", () => {
+    expect(
+      createPrArgs({ remote, base: "main", title: "  Add the thing  ", body: "Why" }),
+    ).toEqual([
+      "pr",
+      "create",
+      "--repo",
+      "owner/repo",
+      "--base",
+      "main",
+      "--title",
+      "Add the thing",
+      "--body",
+      "Why",
+    ]);
+    expect(createPrArgs({ remote, title: "T", draft: true })).toContain("--draft");
+    expect(createPrArgs({ remote, title: "T" })).not.toContain("--head");
+    expect(createPrArgs({ title: "T" })).not.toContain("--repo");
+  });
+
+  test("createdPrUrl reads gh's output", () => {
+    expect(createdPrUrl("https://github.com/owner/repo/pull/12\n")).toBe(
+      "https://github.com/owner/repo/pull/12",
+    );
+    expect(createdPrUrl("Creating pull request for feature into main\n")).toBeNull();
   });
 });

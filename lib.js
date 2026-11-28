@@ -210,14 +210,42 @@ export function timeAgo(value, now = Date.now()) {
 }
 
 /**
- * @param {Remote | null | undefined} remote
- * @param {string | null | undefined} branch
+ * A starting title from the branch name: `feat/create-pr` → `Create pr`.
+ * Empty for a detached HEAD or an unnamed branch.
+ * @param {unknown} branch
  */
-export function compareUrl(remote, branch) {
-  if (!remote?.web) return null;
-  if (!branch) return `${remote.web}/pulls`;
-  const head = encodeURI(branch).replace(/#/g, "%23").replace(/\?/g, "%3F");
-  return `${remote.web}/compare/${head}?expand=1`;
+export function titleFromBranch(branch) {
+  const raw = String(branch ?? "").trim();
+  if (!raw || raw === "HEAD") return "";
+  const tail = raw.split("/").filter(Boolean).pop() ?? "";
+  const words = tail.replace(/[-_.]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!words) return "";
+  return words[0].toUpperCase() + words.slice(1);
+}
+
+/**
+ * Arguments for a non-interactive `gh pr create`. The head branch is left out
+ * on purpose: gh reads it from the checkout, which is also what lets it find
+ * the right head repo for a fork.
+ * @param {{ remote?: Remote | null, base?: string | null, title: string, body?: string, draft?: boolean }} input
+ * @returns {string[]}
+ */
+export function createPrArgs({ remote, base, title, body = "", draft = false }) {
+  const args = ["pr", "create"];
+  if (remote?.repoArg) args.push("--repo", remote.repoArg);
+  if (base) args.push("--base", base);
+  args.push("--title", String(title ?? "").trim(), "--body", String(body ?? ""));
+  if (draft) args.push("--draft");
+  return args;
+}
+
+/**
+ * The pull request URL gh prints after creating one.
+ * @param {unknown} text
+ */
+export function createdPrUrl(text) {
+  const match = /https?:\/\/\S+?\/pull\/(\d+)/.exec(String(text ?? ""));
+  return match ? match[0] : null;
 }
 
 /**
@@ -240,7 +268,7 @@ export function ghPathFrom(text) {
 
 /**
  * @param {unknown} text
- * @returns {"auth" | "rate-limit" | "network" | "not-git" | "no-remote" | "other"}
+ * @returns {"auth" | "rate-limit" | "network" | "not-git" | "no-remote" | "not-pushed" | "other"}
  */
 export function classifyGhFailure(text) {
   const value = String(text ?? "").toLowerCase();
@@ -258,6 +286,12 @@ export function classifyGhFailure(text) {
   )
     return "network";
   if (/not a git repository/.test(value)) return "not-git";
+  if (
+    /must first push|not (?:been )?pushed|no commits between|head sha can't be blank|does not have any commits yet|no upstream branch/.test(
+      value,
+    )
+  )
+    return "not-pushed";
   if (/no git remotes|none of the git remotes|could not determine.*repo|unable to determine.*repo/.test(value)) return "no-remote";
   return "other";
 }
