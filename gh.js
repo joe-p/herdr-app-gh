@@ -3,7 +3,7 @@
 // remote space only `git` is run there (to read the remote URL and branch);
 // that does not touch GitHub or need an account.
 
-import { exec, home, window } from "herdr";
+import { appHome, exec, home, readTextFile, window, writeTextFile } from "herdr";
 import { choosePrs, classifyGhFailure, ghPathFrom, parseRemoteConfig, pickRemote } from "./lib.js";
 
 const FIELDS = [
@@ -43,6 +43,69 @@ export class GhError extends Error {
 
 const textOf = (error) => String(error?.message ?? error ?? "");
 
+/** Recent resolution/exec steps, shown in the panel's diagnostics block. */
+const logLines = [];
+const LOG_LIMIT = 100;
+
+function log(message) {
+  const line = `${new Date().toISOString().slice(11, 19)} ${message}`;
+  logLines.push(line);
+  if (logLines.length > LOG_LIMIT) logLines.shift();
+  console.log(`[gh-prs] ${message}`);
+}
+
+/** @returns {string[]} */
+export function diagnostics() {
+  return logLines.slice();
+}
+
+/** Adds a panel-level note (for confirming which build is loaded). */
+export function note(message) {
+  log(message);
+}
+
+let saveChain = Promise.resolve();
+let savedText = null;
+
+/** Mirrors the in-panel log to ~/.config/herdr-app/gh-prs-debug.log so it can
+ *  be inspected without the panel. Never lets a logging failure break data. */
+export function saveDiagnostics() {
+  saveChain = saveChain.then(async () => {
+    const text = `${logLines.join("\n")}\n`;
+    if (text === savedText) return;
+    try {
+      const path = `${appHome()}/gh-prs-debug.log`;
+      const old = await readTextFile(path);
+      await writeTextFile(path, text, old);
+      savedText = text;
+    } catch {
+      // Diagnostics are best-effort.
+    }
+  });
+  return saveChain;
+}
+
+let loggedEnvironment = false;
+
+/** Record the HOME and PATH the mod's `exec` actually sees. */
+async function logEnvironment() {
+  if (loggedEnvironment) return;
+  loggedEnvironment = true;
+  log("--- environment ---");
+  try {
+    const result = isWindows()
+      ? await exec("cmd", ["/c", "echo HOME=%HOME%& echo PATH=%PATH%"], { timeout: 5_000 })
+      : await exec("sh", ["-c", 'printf "HOME=%s\\nPATH=%s\\n" "$HOME" "$PATH"'], {
+          timeout: 5_000,
+        });
+    for (const line of result.stdout.trim().split(/\r?\n/)) {
+      if (line) log(line);
+    }
+  } catch (error) {
+    log(`environment check failed: ${textOf(error).slice(0, 200)}`);
+  }
+}
+
 /** Herdr's GUI/core PATH is often the launchd one: no mise, asdf, nix or
  *  interactive-shell additions. Resolve gh once instead of trusting `gh` to
  *  be on PATH. */
@@ -61,8 +124,15 @@ function joinPath(...parts) {
 async function works(path) {
   try {
     const result = await exec(path, ["--version"], { timeout: 5_000 });
-    return result.code === 0 && /gh version/i.test(result.stdout);
-  } catch {
+    const ok = result.code === 0 && /gh version/i.test(result.stdout);
+    log(
+      `check ${path}: code=${result.code} ${ok ? "ok" : "not gh"} ${JSON.stringify(
+        (result.stdout || result.stderr || "").trim().slice(0, 90),
+      )}`,
+    );
+    return ok;
+  } catch (error) {
+    log(`check ${path}: ${textOf(error).slice(0, 180)}`);
     return false;
   }
 }
@@ -108,9 +178,14 @@ async function miseGh() {
   ];
   for (const candidate of [...new Set(candidates)]) {
     try {
+      log(`mise: ${candidate}`);
       const result = await exec(candidate, ["which", "gh"], { timeout: 6_000 });
-      if (result.code !== 0) continue;
+      if (result.code !== 0) {
+        log(`mise ${candidate}: code=${result.code} ${textOf(result.stderr).slice(0, 120)}`);
+        continue;
+      }
       const path = ghPathFrom(result.stdout);
+      log(`mise which gh: ${path ?? "(no path)"}`);
       if (path && (await works(path))) return path;
     } catch {
       // Try the next mise location.
@@ -131,9 +206,14 @@ async function shellGh() {
   for (const shell of [...new Set(shells)]) {
     for (const flags of [["-ic"], ["-lc"], ["-lic"]]) {
       try {
+        log(`shell: ${shell} ${flags.join(" ")}`);
         const result = await exec(shell, [...flags, "command -v gh"], { timeout: 8_000 });
-        if (result.code !== 0) continue;
+        if (result.code !== 0) {
+          log(`shell ${shell} ${flags.join(" ")}: code=${result.code}`);
+          continue;
+        }
         const path = ghPathFrom(result.stdout);
+        log(`shell command -v gh: ${path ?? "(no path)"}`);
         if (path && (await works(path))) return path;
       } catch {
         // Try the next shell or mode.
@@ -150,6 +230,8 @@ async function resolveGh() {
   if (Date.now() - ghMissingAt < GH_MISSING_TTL) return null;
 
   ghLookup = (async () => {
+    log("resolving gh");
+    await logEnvironment();
     if (await works("gh")) return (ghExecutable = "gh");
     if (isWindows()) {
       const found = await whereGh();
@@ -164,12 +246,15 @@ async function resolveGh() {
       const shell = await shellGh();
       if (shell) return (ghExecutable = shell);
     }
+    log("gh not found by any method");
     ghMissingAt = Date.now();
     return null;
   })();
 
   try {
-    return await ghLookup;
+    const found = await ghLookup;
+    log(`resolved gh: ${found ?? "(none)"}`);
+    return found;
   } finally {
     ghLookup = null;
   }
@@ -248,10 +333,12 @@ async function gh(args, retried = false) {
     );
   }
 
+  log(`gh ${args.slice(0, 5).join(" ")}${args.length > 5 ? " …" : ""}`);
   let result;
   try {
     // No `on`: this is the entire point. gh and its login live here.
     result = await exec(command, args, { timeout: GH_TIMEOUT });
+    log(`gh exit ${result.code}`);
   } catch (error) {
     const detail = textOf(error);
     if (!retried && ghExecutable !== "gh" && /no such file|not found|enoent/i.test(detail)) {
@@ -270,6 +357,7 @@ async function gh(args, retried = false) {
 
   if (result.code !== 0) {
     const detail = `${result.stderr ?? ""}\n${result.stdout ?? ""}`.trim();
+    log(`gh failed: ${detail.slice(0, 300)}`);
     const kind = classifyGhFailure(detail);
     throw new GhError(kind, ghMessage(kind), detail);
   }
@@ -304,14 +392,16 @@ function ghMessage(kind) {
 /**
  * @param {{ cwd: string | null, on: string | null, branch: string | null }} location
  */
-export async function loadPrs(location) {
+async function loadPrsInner(location) {
   if (!location.cwd) {
     throw new GhError("location", "No folder to inspect.", "Open a terminal in a git repository.");
   }
+  log(`location: cwd=${location.cwd} on=${location.on ?? "local"} branch=${location.branch ?? "(none)"}`);
   const [remote, branch] = await Promise.all([
     resolveRepo(location.cwd, location.on),
     resolveBranch(location.cwd, location.on, location.branch),
   ]);
+  log(`repo: ${remote.repoArg} (${remote.host}) branch: ${branch ?? "(detached)"}`);
 
   const base = ["pr", "list", "--repo", remote.repoArg, "--json", FIELDS, "--limit", "100"];
   const open = await gh([...base, "--state", "open"]);
@@ -332,6 +422,14 @@ export async function loadPrs(location) {
     at: Date.now(),
     machine: location.on ?? null,
   };
+}
+
+export async function loadPrs(location) {
+  try {
+    return await loadPrsInner(location);
+  } finally {
+    await saveDiagnostics();
+  }
 }
 
 /** Opens a URL with the machine's normal browser. @param {string} url */

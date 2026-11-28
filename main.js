@@ -23,7 +23,7 @@ import {
   theme,
   window,
 } from "herdr";
-import { copyText, loadPrs, openExternal } from "./gh.js";
+import { copyText, diagnostics, loadPrs, note, openExternal } from "./gh.js";
 import { compareUrl, prState, reviewLabel, summarizeChecks, timeAgo } from "./lib.js";
 
 const MOD = "gh-prs";
@@ -154,7 +154,9 @@ export default class PullRequests extends View {
     this.active = window()?.visible !== false;
     this.wasShown = this.shown();
     this.retryAt = 0;
+    this.debug = false;
     if (checking()) return;
+    note("panel init: gh-prs diagnostics build 2");
     this.refresh(cx);
     cx.timer.every(1000, (cx) => this.tick(cx));
   }
@@ -370,10 +372,12 @@ export default class PullRequests extends View {
       .text_color(t.foreground)
       .text_size(13)
       .when(!overlay, (el) => el.rounded(10).border_1().border_color(t.border))
+      // A popup can size itself to content; keep the list from collapsing.
+      .when(overlay, (el) => el.min_h(420))
       .child(this.header(t, cx))
       .child(this.body(t, cx));
 
-    const footer = this.footer(t);
+    const footer = this.footer(t, cx);
     return footer ? root.child(footer) : root;
   }
 
@@ -459,6 +463,7 @@ export default class PullRequests extends View {
       .flex_1()
       .min_h(0)
       .when(Boolean(this.error), (el) => el.child(this.banner(t, cx)))
+      .when(this.debug, (el) => el.child(this.debugBlock(t)))
       .child(
         v_flex()
           .id("gh-prs-list")
@@ -635,6 +640,7 @@ export default class PullRequests extends View {
     return v_flex()
       .flex_1()
       .min_h(0)
+      .overflow_y_scrollbar()
       .justify_center()
       .p(18)
       .gap(9)
@@ -654,6 +660,61 @@ export default class PullRequests extends View {
             .gap(6)
             .child(textButton(t, "gh-prs-error-action", info.action[0], info.action[1])),
         ),
+      )
+      .child(this.debugBlock(t));
+  }
+
+  debugBlock(t) {
+    const lines = diagnostics();
+    const text = lines.join("\n");
+    return v_flex()
+      .mt(2)
+      .w_full()
+      .min_h(0)
+      .p(8)
+      .rounded(6)
+      .bg(t.raised)
+      .gap(4)
+      .child(
+        h_flex()
+          .gap(8)
+          .items_center()
+          .child(div().flex_1().text_size(10).font_semibold().text_color(t.muted).child("Diagnostics"))
+          .child(
+            h_flex()
+              .id("gh-prs-copy-debug")
+              .px(6)
+              .py(2)
+              .flex_none()
+              .rounded(4)
+              .cursor_pointer()
+              .text_size(10)
+              .text_color(t.accent)
+              .hover((s) => s.bg(t.hover))
+              .on_mouse_down("left", (_event, cx) => cx.stop_propagation())
+              .on_click(async () => {
+                try {
+                  await copyText(text);
+                  notify({ title: "Copied diagnostics", level: "success", timeout: 1800 });
+                } catch (error) {
+                  notify({ title: "Could not copy diagnostics", body: message(error), level: "error" });
+                }
+              })
+              .child("copy"),
+          ),
+      )
+      .child(
+        v_flex()
+          .id("gh-prs-debug-lines")
+          .max_h(220)
+          .min_h(0)
+          .overflow_y_scrollbar()
+          .gap(1)
+          .children(
+            (lines.length ? lines : ["No diagnostics yet."]).map((line) =>
+              div().text_size(9.5).text_color(t.dim).child(line),
+            ),
+          ),
       );
   }
 
@@ -691,7 +752,7 @@ export default class PullRequests extends View {
       );
   }
 
-  footer(t) {
+  footer(t, cx) {
     const data = this.data;
     if (!data) return null;
     const parts = [`Updated ${timeAgo(data.at)}`];
@@ -708,6 +769,20 @@ export default class PullRequests extends View {
       .text_size(10.5)
       .text_color(t.dim)
       .child(div().flex_1().min_w(0).truncate().child(parts.join(" · ")))
-      .when(Boolean(data.machine), (el) => el.child(div().flex_none().child(data.machine)));
+      .when(Boolean(data.machine), (el) => el.child(div().flex_none().child(data.machine)))
+      .child(
+        h_flex()
+          .id("gh-prs-debug-toggle")
+          .flex_none()
+          .cursor_pointer()
+          .text_color(this.debug ? t.accent : t.dim)
+          .hover((s) => s.text_color(t.foreground))
+          .on_mouse_down("left", (_event, cx) => cx.stop_propagation())
+          .on_click((_event, cx) => {
+            this.debug = !this.debug;
+            cx.notify();
+          })
+          .child(this.debug ? "hide debug" : "debug"),
+      );
   }
 }

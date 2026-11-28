@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the GitHub pull request panel as a Herdr app mod.
 #
-#   ./install.sh                    symlink, add a right panel, bind cmd-shift-g
+#   ./install.sh                    copy the mod, add a right panel, bind cmd-shift-g
 #   ./install.sh --no-key           ...without touching keys.json
 #   ./install.sh --no-layout        ...without touching the layout
 #   GH_PRS_KEY=cmd-shift-r ./install.sh
@@ -10,7 +10,10 @@
 # The layout gets a hidden "gh-prs" block beside the existing right panel.
 # The key runs layout.toggle, an app command, so it also opens the panel the
 # first time (when the mod has not started yet). Re-run after pulling changes;
-# it is idempotent. A symlink means edits here reload in the open window.
+# it is idempotent.
+#
+# The mod is copied into the mods folder, not symlinked: Herdr hot-reloads a
+# real mod folder on save, but not the target of a symlinked folder.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -50,12 +53,19 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 mkdir -p "$app_home/mods"
-if [ -e "$dest" ] && [ ! -L "$dest" ]; then
-  echo "error: $dest exists and is not a symlink. Move it aside, then re-run." >&2
+if [ -L "$dest" ]; then
+  rm "$dest"
+  echo "replaced symlink $dest with a real folder"
+fi
+if [ -e "$dest" ] && [ ! -d "$dest" ]; then
+  echo "error: $dest exists and is not a directory. Move it aside, then re-run." >&2
   exit 1
 fi
-ln -sfn "$here" "$dest"
-echo "linked $dest -> $here"
+mkdir -p "$dest"
+for file in main.js gh.js lib.js mod.json copy.svg; do
+  cp "$here/$file" "$dest/$file"
+done
+echo "copied runtime files to $dest"
 
 node_id="gh-prs"
 layout_file="$app_home/layouts/$layout_name.json"

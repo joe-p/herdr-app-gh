@@ -40,13 +40,15 @@ GH_PRS_KEY=cmd-shift-r ./install.sh
 GH_PRS_LAYOUT=my-layout ./install.sh
 ```
 
-The installer links this folder into `~/.config/herdr-app/mods/gh-prs`, adds a
-hidden `gh-prs` block beside the existing right panel in the chosen layout, and
-binds the key to `layout.toggle {id: "gh-prs"}`. Because the key runs an app
-command, it also opens the panel the first time, before the mod has started.
+The installer copies the runtime files into
+`~/.config/herdr-app/mods/gh-prs` (a real folder, not a symlink), adds a hidden
+`gh-prs` block beside the existing right panel in the chosen layout, and binds
+the key to `layout.toggle {id: "gh-prs"}`. Because the key runs an app command,
+it also opens the panel the first time, before the mod has started.
 
 The layout edit is backed up once as `<layout>.json.bak-gh-prs`. Re-running the
-installer is safe. While Herdr is open, edits reload on save.
+installer is safe and re-copies the mod. Herdr hot-reloads a real mod folder on
+save, but not the target of a symlinked one; that is why this installs a copy.
 
 The command palette has *GitHub pull requests* as a popup fallback, even
 without the panel or key.
@@ -91,7 +93,13 @@ machine.
 ```sh
 bun test                 # remote parsing, checks, PR selection, links
 herdr-app check .        # validates mod.json + main.js
+./install.sh             # re-copy into Herdr after edits
 ```
+
+While developing, the panel has a `debug` link in its footer and always shows
+**Diagnostics** under an error state. The same log is mirrored to
+`~/.config/herdr-app/gh-prs-debug.log`, including the PATH `exec` actually sees,
+each `gh` lookup candidate, and the final resolved executable.
 
 `lib.js` is dependency-free so it stays testable under plain `bun test`;
 `gh.js` and `main.js` touch the Herdr runtime.
