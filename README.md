@@ -1,0 +1,97 @@
+# Herdr GitHub PRs
+
+A Herdr mod: a right-side panel with the pull requests for the repo and branch
+in the terminal you're looking at.
+
+- **Follows the focused terminal** — switch tabs or spaces and the list follows
+  that folder, machine and branch.
+- **Current branch first** — the branch's PR is pinned above the repo's open
+  PRs. If it has no open PR, a merged or closed one is shown instead.
+- **Read-only** — click a row to open it in the browser, or copy its link. It
+  never checks out, merges or comments.
+- **Auth stays local** — every `gh` call runs on the machine running Herdr,
+  with that machine's GitHub login. A remote space only pays for an
+  unauthenticated `git` read of its remote URL and branch.
+
+## Requirements
+
+- The GitHub CLI (`gh`) on the machine running Herdr, signed in:
+
+  ```sh
+  gh auth login
+  ```
+
+- A git repo with a GitHub remote (`origin`, `upstream`, or another remote with
+  a GitHub-looking host).
+
+Herdr's app/core PATH is usually the minimal launchd PATH, so tools activated
+only in `.zshrc` (mise, asdf, nix) are not inherited. The mod resolves `gh`
+from the usual install paths, `mise which gh`, or your login shell. If it still
+cannot find it, put `gh` in `~/.local/bin` or add its directory to the PATH
+Herdr starts with.
+
+## Install
+
+```sh
+./install.sh                 # symlink + right panel + cmd-shift-g
+./install.sh --no-key        # ...without touching keys.json
+./install.sh --no-layout     # ...without touching layouts/main.json
+GH_PRS_KEY=cmd-shift-r ./install.sh
+GH_PRS_LAYOUT=my-layout ./install.sh
+```
+
+The installer links this folder into `~/.config/herdr-app/mods/gh-prs`, adds a
+hidden `gh-prs` block beside the existing right panel in the chosen layout, and
+binds the key to `layout.toggle {id: "gh-prs"}`. Because the key runs an app
+command, it also opens the panel the first time, before the mod has started.
+
+The layout edit is backed up once as `<layout>.json.bak-gh-prs`. Re-running the
+installer is safe. While Herdr is open, edits reload on save.
+
+The command palette has *GitHub pull requests* as a popup fallback, even
+without the panel or key.
+
+## Use
+
+- **Key** — show/hide the panel (default `cmd-shift-g`).
+- **Click a row** — open the PR on github.com.
+- **⧉** — copy the PR link.
+- **↻** — refresh now. The panel also refreshes when the repo or branch
+  changes, and once a minute while it is visible.
+- **×** — hide the panel.
+- **Create** — when the current branch has no PR, open GitHub's compare page.
+
+### When something is missing
+
+- **GitHub CLI not found** — a button opens cli.github.com.
+- **Not signed in** — *Sign in* opens `gh auth login` in a new local terminal.
+  Finish there, then press ↻.
+- **No GitHub remote / not a git repo / machine unreachable** — the panel says
+  which; no GitHub call is made.
+- **Rate limit or network error** — retry after a moment. Failures back off for
+  30 seconds so a broken connection is not hammered.
+
+## Remote spaces
+
+A space on another machine works as long as that machine is reachable: Herdr
+runs `git` there to find the remote, then the panel runs `gh` **here** against
+`owner/repo`. Nothing is installed, authenticated or queried on the remote
+machine.
+
+## Limits
+
+- GitHub only (github.com or a GitHub Enterprise host).
+- At most 100 open PRs per repo; the footer says when the list is capped.
+- No checkout, merge, review or comment actions.
+- The remote machine must be reachable for its git remote and branch; if it
+  isn't, the panel shows a machine error instead of stale PRs.
+
+## Develop
+
+```sh
+bun test                 # remote parsing, checks, PR selection, links
+herdr-app check .        # validates mod.json + main.js
+```
+
+`lib.js` is dependency-free so it stays testable under plain `bun test`;
+`gh.js` and `main.js` touch the Herdr runtime.

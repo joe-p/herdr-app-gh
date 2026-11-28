@@ -1,0 +1,378 @@
+// GitHub data for the panel. Every `gh` call runs on THIS machine, with this
+// machine's gh login, even when the active space is on another machine. On a
+// remote space only `git` is run there (to read the remote URL and branch);
+// that does not touch GitHub or need an account.
+
+import { exec, home, window } from "herdr";
+import { choosePrs, classifyGhFailure, ghPathFrom, parseRemoteConfig, pickRemote } from "./lib.js";
+
+const FIELDS = [
+  "number",
+  "title",
+  "state",
+  "isDraft",
+  "url",
+  "headRefName",
+  "baseRefName",
+  "author",
+  "reviewDecision",
+  "statusCheckRollup",
+  "updatedAt",
+  "isCrossRepository",
+].join(",");
+const GH_TIMEOUT = 20_000;
+const GIT_TIMEOUT = 10_000;
+const REPO_TTL = 5 * 60_000;
+
+/** Remote URLs rarely change, and a remote space pays for every git call. */
+const repos = new Map();
+
+export class GhError extends Error {
+  /**
+   * @param {string} kind
+   * @param {string} message
+   * @param {string} [detail]
+   */
+  constructor(kind, message, detail = "") {
+    super(message);
+    this.name = "GhError";
+    this.kind = kind;
+    this.detail = detail;
+  }
+}
+
+const textOf = (error) => String(error?.message ?? error ?? "");
+
+/** Herdr's GUI/core PATH is often the launchd one: no mise, asdf, nix or
+ *  interactive-shell additions. Resolve gh once instead of trusting `gh` to
+ *  be on PATH. */
+let ghExecutable = null;
+let ghLookup = null;
+let ghMissingAt = 0;
+const GH_MISSING_TTL = 30_000;
+
+const isWindows = () => (window()?.platform ?? "linux") === "windows";
+
+function joinPath(...parts) {
+  return parts.filter(Boolean).join(isWindows() ? "\\" : "/");
+}
+
+/** True when this path is a working GitHub CLI. */
+async function works(path) {
+  try {
+    const result = await exec(path, ["--version"], { timeout: 5_000 });
+    return result.code === 0 && /gh version/i.test(result.stdout);
+  } catch {
+    return false;
+  }
+}
+
+function ghCandidates() {
+  const user = home();
+  return [
+    joinPath(user, ".local", "share", "mise", "shims", "gh"),
+    joinPath(user, ".local", "bin", "gh"),
+    joinPath(user, ".nix-profile", "bin", "gh"),
+    "/opt/homebrew/bin/gh",
+    "/usr/local/bin/gh",
+    "/usr/bin/gh",
+    "/opt/local/bin/gh",
+    "/snap/bin/gh",
+    "/run/current-system/sw/bin/gh",
+  ];
+}
+
+/** Windows' PATH lookup helper, for scoop/chocolatey/winget installs. */
+async function whereGh() {
+  try {
+    const result = await exec("where", ["gh"], { timeout: 5_000 });
+    if (result.code !== 0) return null;
+    for (const line of result.stdout.split(/\r?\n/)) {
+      const path = line.trim();
+      if (path && (await works(path))) return path;
+    }
+  } catch {
+    // No `where`; fall through.
+  }
+  return null;
+}
+
+/** `mise which gh` works even when the shims directory is not on PATH. */
+async function miseGh() {
+  const user = home();
+  const candidates = [
+    joinPath(user, ".local", "bin", "mise"),
+    "/opt/homebrew/bin/mise",
+    "/usr/local/bin/mise",
+    "mise",
+  ];
+  for (const candidate of [...new Set(candidates)]) {
+    try {
+      const result = await exec(candidate, ["which", "gh"], { timeout: 6_000 });
+      if (result.code !== 0) continue;
+      const path = ghPathFrom(result.stdout);
+      if (path && (await works(path))) return path;
+    } catch {
+      // Try the next mise location.
+    }
+  }
+  return null;
+}
+
+/** Last resort: ask the user's interactive/login shell, where mise is activated. */
+async function shellGh() {
+  const shells = [
+    "/bin/zsh",
+    "/bin/bash",
+    "/bin/sh",
+    "/usr/bin/zsh",
+    "/usr/local/bin/zsh",
+  ];
+  for (const shell of [...new Set(shells)]) {
+    for (const flags of [["-ic"], ["-lc"], ["-lic"]]) {
+      try {
+        const result = await exec(shell, [...flags, "command -v gh"], { timeout: 8_000 });
+        if (result.code !== 0) continue;
+        const path = ghPathFrom(result.stdout);
+        if (path && (await works(path))) return path;
+      } catch {
+        // Try the next shell or mode.
+      }
+    }
+  }
+  return null;
+}
+
+/** @returns {Promise<string | null>} "gh", an absolute path, or null. */
+async function resolveGh() {
+  if (ghExecutable) return ghExecutable;
+  if (ghLookup) return ghLookup;
+  if (Date.now() - ghMissingAt < GH_MISSING_TTL) return null;
+
+  ghLookup = (async () => {
+    if (await works("gh")) return (ghExecutable = "gh");
+    if (isWindows()) {
+      const found = await whereGh();
+      if (found) return (ghExecutable = found);
+    }
+    for (const candidate of ghCandidates()) {
+      if (await works(candidate)) return (ghExecutable = candidate);
+    }
+    const mise = await miseGh();
+    if (mise) return (ghExecutable = mise);
+    if (!isWindows()) {
+      const shell = await shellGh();
+      if (shell) return (ghExecutable = shell);
+    }
+    ghMissingAt = Date.now();
+    return null;
+  })();
+
+  try {
+    return await ghLookup;
+  } finally {
+    ghLookup = null;
+  }
+}
+
+/**
+ * @param {string} cwd
+ * @param {string[]} args
+ * @param {string | null} on
+ * @param {number} timeout
+ */
+async function git(cwd, args, on, timeout = GIT_TIMEOUT) {
+  try {
+    return await exec("git", args, { cwd, on, timeout });
+  } catch (error) {
+    throw new GhError(
+      "machine",
+      on ? `Could not reach ${on}.` : "Could not run git.",
+      textOf(error),
+    );
+  }
+}
+
+/**
+ * @param {string} cwd
+ * @param {string | null} on
+ * @returns {Promise<import("./lib.js").Remote>}
+ */
+async function resolveRepo(cwd, on) {
+  const key = `${on ?? ""}\0${cwd}`;
+  const cached = repos.get(key);
+  if (cached && Date.now() - cached.at < REPO_TTL) return cached.remote;
+
+  const inside = await git(cwd, ["rev-parse", "--is-inside-work-tree"], on);
+  if (inside.code !== 0 || inside.stdout.trim() !== "true") {
+    throw new GhError("not-git", "This folder is not a git repository.", inside.stderr.trim());
+  }
+
+  const config = await git(cwd, ["config", "--get-regexp", "^remote\\..*\\.url$"], on);
+  if (config.code !== 0) {
+    throw new GhError("no-remote", "This repository has no git remote to find GitHub from.", config.stderr.trim());
+  }
+  const remote = pickRemote(parseRemoteConfig(config.stdout));
+  if (!remote) {
+    throw new GhError("no-remote", "This repository's remotes do not point at GitHub.", config.stdout.trim());
+  }
+  repos.set(key, { remote, at: Date.now() });
+  return remote;
+}
+
+/**
+ * The live branch is normally in panes(); fall back to git for detached or
+ * brand-new terminals. Detached HEAD has no branch to match a PR against.
+ * @param {string} cwd
+ * @param {string | null} on
+ * @param {string | null | undefined} live
+ */
+async function resolveBranch(cwd, on, live) {
+  if (live && live !== "HEAD") return live;
+  const result = await git(cwd, ["symbolic-ref", "--short", "-q", "HEAD"], on);
+  return result.code === 0 ? result.stdout.trim() || null : null;
+}
+
+/**
+ * @param {string[]} args
+ * @param {boolean} retried
+ * @returns {Promise<any[]>}
+ */
+async function gh(args, retried = false) {
+  const command = await resolveGh();
+  if (!command) {
+    throw new GhError(
+      "missing-gh",
+      "The GitHub CLI (gh) is not installed on this machine, or Herdr cannot find it.",
+      "Herdr's PATH does not include mise/asdf/nix shell setup. The mod checked the usual install paths, `mise which gh`, and your login shell. Put gh in ~/.local/bin, or add its directory to the PATH Herdr starts with.",
+    );
+  }
+
+  let result;
+  try {
+    // No `on`: this is the entire point. gh and its login live here.
+    result = await exec(command, args, { timeout: GH_TIMEOUT });
+  } catch (error) {
+    const detail = textOf(error);
+    if (!retried && ghExecutable !== "gh" && /no such file|not found|enoent/i.test(detail)) {
+      // A version-pinned mise path can disappear after an upgrade: find it again.
+      ghExecutable = null;
+      return gh(args, true);
+    }
+    if (/timed out|timeout/i.test(detail)) {
+      throw new GhError("network", "The GitHub CLI timed out.", detail);
+    }
+    if (/no such file|not found|enoent|failed to start|spawn|executable/i.test(detail)) {
+      throw new GhError("missing-gh", "The GitHub CLI (gh) is not installed on this machine.", detail);
+    }
+    throw new GhError("other", "Could not run the GitHub CLI.", detail);
+  }
+
+  if (result.code !== 0) {
+    const detail = `${result.stderr ?? ""}\n${result.stdout ?? ""}`.trim();
+    const kind = classifyGhFailure(detail);
+    throw new GhError(kind, ghMessage(kind), detail);
+  }
+
+  try {
+    const value = JSON.parse(result.stdout || "[]");
+    if (!Array.isArray(value)) throw new Error("expected a list");
+    return value;
+  } catch {
+    throw new GhError("other", "Could not read GitHub's response.", result.stdout.slice(0, 300));
+  }
+}
+
+/** @param {string} kind */
+function ghMessage(kind) {
+  switch (kind) {
+    case "auth":
+      return "The GitHub CLI is not signed in on this machine.";
+    case "rate-limit":
+      return "GitHub's API rate limit was reached.";
+    case "network":
+      return "Could not reach GitHub.";
+    case "not-git":
+      return "This folder is not a git repository.";
+    case "no-remote":
+      return "This repository has no GitHub remote.";
+    default:
+      return "The GitHub CLI could not list pull requests.";
+  }
+}
+
+/**
+ * @param {{ cwd: string | null, on: string | null, branch: string | null }} location
+ */
+export async function loadPrs(location) {
+  if (!location.cwd) {
+    throw new GhError("location", "No folder to inspect.", "Open a terminal in a git repository.");
+  }
+  const [remote, branch] = await Promise.all([
+    resolveRepo(location.cwd, location.on),
+    resolveBranch(location.cwd, location.on, location.branch),
+  ]);
+
+  const base = ["pr", "list", "--repo", remote.repoArg, "--json", FIELDS, "--limit", "100"];
+  const open = await gh([...base, "--state", "open"]);
+  let all = open;
+  if (branch && !open.some((pr) => pr?.headRefName === branch)) {
+    // The branch's PR may already be merged or closed. Only pay for this call
+    // when the open list did not already answer the question.
+    all = await gh([...base, "--state", "all"]);
+  }
+  const { pinned, others } = choosePrs(open, all, branch);
+  return {
+    remote,
+    branch,
+    pinned,
+    others,
+    openCount: open.length,
+    truncated: open.length >= 100,
+    at: Date.now(),
+    machine: location.on ?? null,
+  };
+}
+
+/** Opens a URL with the machine's normal browser. @param {string} url */
+export async function openExternal(url) {
+  const platform = window()?.platform ?? "linux";
+  if (platform === "macos") return exec("open", [url]);
+  if (platform === "windows") return exec("cmd", ["/c", "start", "", url]);
+  return exec("xdg-open", [url]);
+}
+
+/** Copies text using the local OS clipboard. @param {string} text */
+export async function copyText(text) {
+  const platform = window()?.platform ?? "linux";
+  if (platform === "macos") {
+    const result = await exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", text]);
+    if (result.code !== 0) throw new GhError("clipboard", "Could not copy to the clipboard.", result.stderr.trim());
+    return;
+  }
+  if (platform === "windows") {
+    const result = await exec("powershell.exe", [
+      "-NoProfile",
+      "-Command",
+      "Set-Clipboard -Value $args[0]",
+      text,
+    ]);
+    if (result.code !== 0) throw new GhError("clipboard", "Could not copy to the clipboard.", result.stderr.trim());
+    return;
+  }
+
+  const attempts = [
+    ["sh", ["-c", 'printf %s "$1" | wl-copy', "sh", text]],
+    ["sh", ["-c", 'printf %s "$1" | xclip -selection clipboard', "sh", text]],
+    ["sh", ["-c", 'printf %s "$1" | xsel --clipboard --input', "sh", text]],
+  ];
+  for (const [command, args] of attempts) {
+    try {
+      const result = await exec(command, args);
+      if (result.code === 0) return;
+    } catch {
+      // Try the next clipboard tool.
+    }
+  }
+  throw new GhError("clipboard", "Could not copy to the clipboard.", "Install wl-copy, xclip or xsel.");
+}

@@ -1,0 +1,19 @@
+{
+  "place": "none",
+  "title": "Pull Requests",
+  "overlay": {
+    "kind": "popup",
+    "width": 720,
+    "height": 0.75
+  },
+  "palette": [
+    {
+      "title": "GitHub pull requests",
+      "command": "mod.open",
+      "args": {
+        "name": "gh-prs"
+      },
+      "words": "github gh pull request pr review branch checks"
+    }
+  ]
+}
