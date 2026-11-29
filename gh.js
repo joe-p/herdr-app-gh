@@ -12,6 +12,7 @@ import {
   ghPathFrom,
   parseRemoteConfig,
   pickRemote,
+  sortIssues,
 } from "./lib.js";
 
 const FIELDS = [
@@ -34,6 +35,8 @@ const FIELDS = [
 const FIELDS_WITHOUT_MERGE = FIELDS.filter(
   (field) => field !== "mergeable" && field !== "mergeStateStatus",
 );
+/** Issues are lighter than pull requests: no checks or mergeability to ask for. */
+const ISSUE_FIELDS = ["number", "title", "state", "url", "author", "labels", "updatedAt"];
 const GH_TIMEOUT = 20_000;
 /** A list of 100 PRs with mergeability asks GitHub to compute 100 merges. */
 const LIST_TIMEOUT = 30_000;
@@ -389,7 +392,7 @@ async function ghExec(args, options = {}, retried = false) {
 
 /**
  * @param {string[]} args
- * @param {{ timeout?: number, cwd?: string }} [options]
+ * @param {{ timeout?: number, cwd?: string, purpose?: "list" | "create" | "issues" }} [options]
  * @returns {Promise<any[]>}
  */
 async function gh(args, options = {}) {
@@ -405,7 +408,7 @@ async function gh(args, options = {}) {
 
 /**
  * @param {string} kind
- * @param {"list" | "create"} [purpose]
+ * @param {"list" | "create" | "issues"} [purpose]
  */
 function ghMessage(kind, purpose = "list") {
   switch (kind) {
@@ -419,29 +422,26 @@ function ghMessage(kind, purpose = "list") {
       return "This folder is not a git repository.";
     case "no-remote":
       return "This repository has no GitHub remote.";
+    case "issues-disabled":
+      return "Issues are disabled on this repository.";
     case "not-pushed":
       return "The branch has to be on GitHub before it can become a pull request.";
     default:
       return purpose === "create"
         ? "Could not create the pull request."
-        : "The GitHub CLI could not list pull requests.";
+        : purpose === "issues"
+          ? "The GitHub CLI could not list issues."
+          : "The GitHub CLI could not list pull requests.";
   }
 }
 
 /**
- * @param {{ cwd: string | null, on: string | null }} location
+ * Open pull requests for the repo, plus the branch's PR (which may be merged or
+ * closed) when the open list has no match.
+ * @param {import("./lib.js").Remote} remote
+ * @param {string | null} branch
  */
-async function loadPrsInner(location) {
-  if (!location.cwd) {
-    throw new GhError("location", "No folder to inspect.", "Open a terminal in a git repository.");
-  }
-  log(`location: cwd=${location.cwd} on=${location.on ?? "local"}`);
-  const [remote, branch] = await Promise.all([
-    resolveRepo(location.cwd, location.on),
-    currentBranch(location.cwd, location.on),
-  ]);
-  log(`repo: ${remote.repoArg} (${remote.host}) branch: ${branch ?? "(detached)"}`);
-
+async function loadPrRows(remote, branch) {
   const base = ["pr", "list", "--repo", remote.repoArg, "--limit", "100"];
   const open = await gh([...base, "--json", FIELDS.join(","), "--state", "open"], {
     timeout: LIST_TIMEOUT,
@@ -453,13 +453,79 @@ async function loadPrsInner(location) {
     all = await gh([...base, "--json", FIELDS_WITHOUT_MERGE.join(","), "--state", "all"]);
   }
   const { pinned, others } = choosePrs(open, all, branch);
+  return { pinned, others, openCount: open.length, truncated: open.length >= 100 };
+}
+
+/**
+ * @param {{ cwd: string | null, on: string | null }} location
+ * @param {"both" | "prs" | "issues"} [filter]
+ */
+async function loadPrsInner(location, filter = "both") {
+  if (!location.cwd) {
+    throw new GhError("location", "No folder to inspect.", "Open a terminal in a git repository.");
+  }
+  log(`location: cwd=${location.cwd} on=${location.on ?? "local"} filter=${filter}`);
+  const [remote, branch] = await Promise.all([
+    resolveRepo(location.cwd, location.on),
+    currentBranch(location.cwd, location.on),
+  ]);
+  log(`repo: ${remote.repoArg} (${remote.host}) branch: ${branch ?? "(detached)"}`);
+
+  const wantPrs = filter !== "issues";
+  const wantIssues = filter !== "prs";
+  const prs = wantPrs
+    ? loadPrRows(remote, branch)
+    : Promise.resolve({ pinned: null, others: [], openCount: 0, truncated: false });
+  const issueRequest = wantIssues
+    ? gh(
+        [
+          "issue",
+          "list",
+          "--repo",
+          remote.repoArg,
+          "--limit",
+          "100",
+          "--state",
+          "open",
+          "--json",
+          ISSUE_FIELDS.join(","),
+        ],
+        { timeout: LIST_TIMEOUT, purpose: "issues" },
+      )
+    : Promise.resolve([]);
+
+  // One list failing should not hide the other: in "both" mode issues degrade
+  // to an explanatory note, while the filter that asks for them alone fails.
+  const [prsResult, issuesResult] = await Promise.allSettled([prs, issueRequest]);
+  if (prsResult.status === "rejected") throw prsResult.reason;
+  let issues = [];
+  let issuesError = null;
+  if (issuesResult.status === "fulfilled") {
+    issues = sortIssues(issuesResult.value);
+  } else if (wantPrs) {
+    const detail = textOf(issuesResult.reason);
+    issuesError =
+      classifyGhFailure(detail) === "issues-disabled"
+        ? "Issues are disabled on this repository."
+        : detail.slice(0, 300);
+    log(`issues failed: ${detail.slice(0, 300)}`);
+  } else {
+    throw issuesResult.reason;
+  }
+
+  const { pinned, others, openCount, truncated } = prsResult.value;
   return {
     remote,
     branch,
     pinned,
     others,
-    openCount: open.length,
-    truncated: open.length >= 100,
+    openCount,
+    truncated,
+    issues,
+    issueCount: issues.length,
+    issuesTruncated: issues.length >= 100,
+    issuesError,
+    filter,
     at: Date.now(),
     machine: location.on ?? null,
   };
@@ -517,9 +583,9 @@ export async function createPr(input) {
   return { url, number: Number(/\/pull\/(\d+)/.exec(url)?.[1]) || null };
 }
 
-export async function loadPrs(location) {
+export async function loadPrs(location, filter = "both") {
   try {
-    return await loadPrsInner(location);
+    return await loadPrsInner(location, filter);
   } finally {
     await saveDiagnostics();
   }

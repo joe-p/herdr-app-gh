@@ -43,7 +43,10 @@ import {
 import {
   checkCounts,
   followCheckout,
+  issueLabels,
+  issueState,
   mergeStatus,
+  normalizeFilter,
   prState,
   summarizeChecks,
   timeAgo,
@@ -53,6 +56,13 @@ import {
 const MOD = "gh-prs";
 const CACHE_MS = 60_000;
 const POLL_MS = 60_000;
+/** The list filter is remembered across restarts in the mod's localStorage. */
+const FILTER_KEY = "gh-prs-filter";
+const FILTERS = [
+  { value: "both", label: "Both" },
+  { value: "prs", label: "PRs" },
+  { value: "issues", label: "Issues" },
+];
 // Herdr's own branch trails a `git checkout`, so the panel reads HEAD itself.
 // Locally that is a few milliseconds; over ssh it is a round trip.
 const BRANCH_MS = 2_000;
@@ -62,6 +72,15 @@ const REMOTE_BRANCH_MS = 30_000;
 const cache = new Map();
 
 const message = (error) => String(error?.message ?? error ?? "Something went wrong.");
+
+/** The saved filter, or both when it is missing or unrecognized. */
+function readFilter() {
+  try {
+    return normalizeFilter(localStorage.getItem(FILTER_KEY));
+  } catch {
+    return "both";
+  }
+}
 
 /** The last terminal the panel followed, shared by the panel and the palette
  *  copy: a panel with the keyboard keeps showing what it was showing. */
@@ -80,6 +99,9 @@ function location() {
 /** The branch is not part of this: it changes in place (a checkout) and the
  *  branch poll reloads what it shows. */
 const locationKey = (loc) => JSON.stringify([loc.on ?? null, loc.cwd ?? null]);
+
+/** Each filter keeps its own list for a location. */
+const keyFor = (context, filter) => `${context.key}\0${filter}`;
 
 function findMod(node, name) {
   if (!node || typeof node !== "object") return null;
@@ -230,8 +252,9 @@ export default class PullRequests extends View {
     this.branchPoll = false;
     this.debug = false;
     this.form = null;
+    this.filter = readFilter();
     if (checking()) return;
-    note("panel init: gh-prs diagnostics build 3");
+    note("panel init: gh-prs diagnostics build 4");
     this.refresh(cx);
     cx.timer.every(1000, (cx) => this.tick(cx));
   }
@@ -239,6 +262,25 @@ export default class PullRequests extends View {
   contextNow() {
     const loc = location();
     return { ...loc, key: locationKey(loc) };
+  }
+
+  /** Cache entries are per location and per filter: asking for issues alone
+   *  does not have to carry the pull request list around. */
+  cacheKey(context) {
+    return keyFor(context, this.filter);
+  }
+
+  /** A branch change or a new PR invalidates every filter's copy, not just the
+   *  one that happens to be showing. */
+  invalidate(context) {
+    for (const { value } of FILTERS) cache.delete(keyFor(context, value));
+  }
+
+  /** The panel's title follows what it is listing. */
+  heading() {
+    if (this.filter === "issues") return "Issues";
+    if (this.filter === "prs") return "Pull requests";
+    return "Issues & PRs";
   }
 
   /** Shown when the panel's layout block is visible, or whenever this is an overlay. */
@@ -278,24 +320,26 @@ export default class PullRequests extends View {
       return;
     }
 
-    const hit = cache.get(context.key);
+    const key = this.cacheKey(context);
+    const filter = this.filter;
+    const hit = cache.get(key);
     if (!force && hit && Date.now() - hit.at < CACHE_MS) {
       this.data = hit.data;
-      this.dataKey = context.key;
+      this.dataKey = key;
       this.error = null;
       this.loading = false;
       return;
     }
-    if (this.loading && this.loadingKey === context.key && !force) return;
+    if (this.loading && this.loadingKey === key && !force) return;
 
     this.loading = true;
-    this.loadingKey = context.key;
+    this.loadingKey = key;
     const id = ++this.request;
     cx.spawn(async (cx) => {
       let data = null;
       let error = null;
       try {
-        data = await loadPrs(context);
+        data = await loadPrs(context, filter);
       } catch (err) {
         error = {
           kind: err?.kind ?? "other",
@@ -306,18 +350,18 @@ export default class PullRequests extends View {
       if (id !== this.request) return;
       this.loading = false;
       if (data) {
-        cache.set(context.key, { data, at: Date.now() });
+        cache.set(key, { data, at: Date.now() });
         this.data = data;
-        this.dataKey = context.key;
+        this.dataKey = key;
         this.error = null;
         this.retryAt = 0;
       } else {
         this.error = error;
         this.retryAt = Date.now() + 30_000;
-        const old = cache.get(context.key);
+        const old = cache.get(key);
         if (old) {
           this.data = old.data;
-          this.dataKey = context.key;
+          this.dataKey = key;
         } else {
           this.data = null;
           this.dataKey = null;
@@ -325,6 +369,38 @@ export default class PullRequests extends View {
       }
       cx.notify();
     });
+  }
+
+  /** Switches what the list shows and reloads it if that view is not cached. */
+  setFilter(filter, cx) {
+    const next = normalizeFilter(filter);
+    if (next === this.filter) return;
+    this.filter = next;
+    try {
+      localStorage.setItem(FILTER_KEY, next);
+    } catch {
+      // The choice lasts for this window only.
+    }
+    // A response for the old filter must not land in the new list.
+    this.request++;
+    this.loading = false;
+    this.error = null;
+    this.data = null;
+    this.dataKey = null;
+    this.closeForm();
+
+    const context = this.context ?? this.contextNow();
+    this.context = context;
+    const key = this.cacheKey(context);
+    const hit = cache.get(key);
+    if (hit) {
+      this.data = hit.data;
+      this.dataKey = key;
+      this.retryAt = 0;
+    } else {
+      this.refresh(cx, true);
+    }
+    cx.notify();
   }
 
   tick(cx) {
@@ -339,12 +415,13 @@ export default class PullRequests extends View {
       this.closeForm();
       // A checkout may have happened while the panel was elsewhere.
       this.branchAt = 0;
-      const hit = cache.get(next.key);
+      const key = this.cacheKey(next);
+      const hit = cache.get(key);
       if (hit) {
         this.data = hit.data;
-        this.dataKey = next.key;
+        this.dataKey = key;
         this.error = null;
-      } else if (this.dataKey !== next.key) {
+      } else if (this.dataKey !== key) {
         this.data = null;
         this.dataKey = null;
         this.error = null;
@@ -392,7 +469,7 @@ export default class PullRequests extends View {
       const same = this.context?.cwd === context.cwd && this.context?.on === context.on;
       if (!same || branch === (this.data?.branch ?? null)) return;
       this.closeForm(cx);
-      if (this.dataKey) cache.delete(this.dataKey);
+      this.invalidate(context);
       this.refresh(cx, true);
       cx.notify();
     });
@@ -417,6 +494,35 @@ export default class PullRequests extends View {
       notify({
         title: "Copied pull request link",
         body: `#${pr.number} ${pr.title ?? ""}`.trim(),
+        level: "success",
+        timeout: 2200,
+      });
+    } catch (error) {
+      notify({ title: "Could not copy link", body: message(error), level: "error" });
+    }
+  }
+
+  async openIssue(issue) {
+    const url =
+      issue?.url ||
+      (this.data?.remote?.web && issue?.number
+        ? `${this.data.remote.web}/issues/${issue.number}`
+        : null);
+    if (!url) return;
+    try {
+      await openExternal(url);
+    } catch (error) {
+      notify({ title: "Could not open issue", body: message(error), level: "error" });
+    }
+  }
+
+  async copyIssue(issue) {
+    if (!issue?.url) return;
+    try {
+      await copyText(issue.url);
+      notify({
+        title: "Copied issue link",
+        body: `#${issue.number} ${issue.title ?? ""}`.trim(),
         level: "success",
         timeout: 2200,
       });
@@ -534,7 +640,7 @@ export default class PullRequests extends View {
           draft,
         });
         if (this.form === form) this.closeForm();
-        cache.delete(this.dataKey);
+        this.invalidate(this.context);
         notify({
           title: `Created pull request${created.number ? ` #${created.number}` : ""}`,
           body: title,
@@ -586,12 +692,13 @@ export default class PullRequests extends View {
     if (!this.context || next.key !== this.context.key) {
       this.context = next;
       this.branchAt = 0;
-      const hit = cache.get(next.key);
+      const key = this.cacheKey(next);
+      const hit = cache.get(key);
       if (hit) {
         this.data = hit.data;
-        this.dataKey = next.key;
+        this.dataKey = key;
         this.error = null;
-      } else if (this.dataKey !== next.key) {
+      } else if (this.dataKey !== key) {
         this.data = null;
         this.dataKey = null;
         this.error = null;
@@ -615,6 +722,7 @@ export default class PullRequests extends View {
       // A popup can size itself to content; keep the list from collapsing.
       .when(overlay, (el) => el.min_h(420))
       .child(this.header(t, cx))
+      .child(this.filterBar(t, cx))
       .child(this.body(t, cx));
 
     const footer = this.footer(t, cx);
@@ -642,7 +750,7 @@ export default class PullRequests extends View {
             h_flex()
               .gap(6)
               .items_center()
-              .child(div().font_semibold().child("Pull requests"))
+              .child(div().font_semibold().child(this.heading()))
               .when(this.loading, (el) =>
                 el.child(
                   svg("mods/workspace-chrome/spinner.svg")
@@ -677,6 +785,40 @@ export default class PullRequests extends View {
       );
   }
 
+  /** Three-way switch: both kinds of items, pull requests only, or issues only. */
+  filterBar(t, cx) {
+    return h_flex()
+      .id("gh-prs-filter")
+      .h(30)
+      .flex_none()
+      .px(10)
+      .gap(2)
+      .items_center()
+      .border_b(1)
+      .border_color(t.border)
+      .children(
+        FILTERS.map(({ value, label }) => {
+          const active = this.filter === value;
+          return h_flex()
+            .id(`gh-prs-filter-${value}`)
+            .h(21)
+            .px(8)
+            .flex_none()
+            .items_center()
+            .rounded(5)
+            .cursor_pointer()
+            .text_size(10.5)
+            .when(active, (el) => el.bg(t.selected).text_color(t.foreground).font_semibold())
+            .when(!active, (el) =>
+              el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)),
+            )
+            .on_mouse_down("left", (_event, cx) => cx.stop_propagation())
+            .on_click((_event, cx) => this.setFilter(value, cx))
+            .child(label);
+        }),
+      );
+  }
+
   body(t, cx) {
     if (this.form) return this.formView(t, cx);
     if (!this.data) {
@@ -686,19 +828,47 @@ export default class PullRequests extends View {
     }
 
     const data = this.data;
+    const showPrs = this.filter !== "issues";
+    const showIssues = this.filter !== "prs";
     const rows = [];
-    if (data.branch) {
-      rows.push(this.sectionLabel(t, "CURRENT BRANCH"));
-      rows.push(data.pinned ? this.prRow(data.pinned, t, true, cx) : this.noBranchPr(t, cx));
+    if (showPrs) {
+      if (data.branch) {
+        rows.push(this.sectionLabel(t, "CURRENT BRANCH"));
+        rows.push(data.pinned ? this.prRow(data.pinned, t, true, cx) : this.noBranchPr(t, cx));
+      }
+      rows.push(
+        this.sectionLabel(
+          t,
+          data.others.length
+            ? `OPEN PULL REQUESTS · ${data.others.length}`
+            : "OPEN PULL REQUESTS",
+        ),
+      );
+      if (data.others.length) rows.push(...data.others.map((pr) => this.prRow(pr, t, false, cx)));
+      else rows.push(this.emptyRow(t, "No open pull requests."));
     }
-    rows.push(
-      this.sectionLabel(
-        t,
-        data.others.length ? `OPEN · ${data.others.length}` : "OPEN",
-      ),
-    );
-    if (data.others.length) rows.push(...data.others.map((pr) => this.prRow(pr, t, false, cx)));
-    else rows.push(div().px(8).py(12).text_size(11.5).text_color(t.dim).child("No open pull requests."));
+    if (showIssues) {
+      rows.push(
+        this.sectionLabel(
+          t,
+          data.issueCount ? `OPEN ISSUES · ${data.issueCount}` : "OPEN ISSUES",
+        ),
+      );
+      if (data.issues?.length) {
+        rows.push(...data.issues.map((issue) => this.issueRow(issue, t, cx)));
+      } else if (data.issuesError) {
+        const disabled = /disabled issues/i.test(data.issuesError);
+        rows.push(
+          this.emptyRow(
+            t,
+            disabled ? "Issues are disabled on this repository." : "Could not load issues.",
+            disabled ? null : data.issuesError,
+          ),
+        );
+      } else {
+        rows.push(this.emptyRow(t, "No open issues."));
+      }
+    }
 
     return v_flex()
       .flex_1()
@@ -877,6 +1047,16 @@ export default class PullRequests extends View {
       .child(label);
   }
 
+  emptyRow(t, text, detail) {
+    return div()
+      .px(8)
+      .py(12)
+      .text_size(11.5)
+      .text_color(t.dim)
+      .when(Boolean(detail), (el) => el.tooltip(detail))
+      .child(text);
+  }
+
   noBranchPr(t, cx) {
     const blocker = this.createBlocker();
     const action =
@@ -971,7 +1151,87 @@ export default class PullRequests extends View {
       );
   }
 
+  issueRow(issue, t, cx) {
+    const state = issueState(issue);
+    const color = stateColor(t, state);
+    const author = issue.author?.login ? `@${issue.author.login}` : "";
+    const labels = issueLabels(issue);
+    const shown =
+      labels.slice(0, 2).join(" · ") + (labels.length > 2 ? ` +${labels.length - 2}` : "");
+    return v_flex()
+      .id(`gh-issue-${issue.number}`)
+      .mx(2)
+      .p(9)
+      .rounded(8)
+      .gap(4)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .on_click(() => this.openIssue(issue))
+      .child(
+        h_flex()
+          .gap(7)
+          .items_center()
+          .child(div().size(7).rounded(4).flex_none().bg(color))
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(12.5)
+              .child(issue.title || "(untitled)"),
+          )
+          .child(div().flex_none().text_size(10.5).text_color(t.dim).child(`#${issue.number}`)),
+      )
+      .child(
+        h_flex()
+          .gap(5)
+          .items_center()
+          .text_size(10.5)
+          .text_color(t.dim)
+          .when(Boolean(author), (el) => el.child(div().min_w(0).truncate().child(author)))
+          .when(state !== "open", (el) => el.child(chip(t, state, color)))
+          .when(labels.length > 0, (el) =>
+            el.child(
+              div()
+                .min_w(0)
+                .truncate()
+                .text_size(9.5)
+                .text_color(t.dim)
+                .tooltip(labels.join(", "))
+                .child(shown),
+            ),
+          )
+          .child(div().flex_1())
+          .child(div().flex_none().child(timeAgo(issue.updatedAt)))
+          .child(
+            h_flex()
+              .id(`gh-issue-copy-${issue.number}`)
+              .size(16)
+              .flex_none()
+              .items_center()
+              .justify_center()
+              .rounded(4)
+              .cursor_pointer()
+              .text_size(11)
+              .text_color(t.dim)
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_mouse_down("left", (_event, cx) => cx.stop_propagation())
+              .on_click((_event, cx) => {
+                cx.stop_propagation();
+                this.copyIssue(issue);
+              })
+              .child(svg("mods/gh-prs/copy.svg").size(11)),
+          ),
+      );
+  }
+
   loadingState(t) {
+    const label =
+      this.filter === "issues"
+        ? "Loading issues…"
+        : this.filter === "prs"
+          ? "Loading pull requests…"
+          : "Loading pull requests and issues…";
     return v_flex()
       .flex_1()
       .items_center()
@@ -979,7 +1239,7 @@ export default class PullRequests extends View {
       .gap(8)
       .text_color(t.dim)
       .child(svg("mods/workspace-chrome/spinner.svg").size(18).spin(900))
-      .child(div().text_size(11.5).child("Loading pull requests…"));
+      .child(div().text_size(11.5).child(label));
   }
 
   errorState(t) {
@@ -999,12 +1259,17 @@ export default class PullRequests extends View {
       },
       "not-git": {
         title: "Not a git repository",
-        body: "Open a terminal in a git repository to see its pull requests.",
+        body: "Open a terminal in a git repository to see its pull requests and issues.",
         action: null,
       },
       "no-remote": {
         title: "No GitHub remote",
         body: "This repository has no remote that maps to GitHub.",
+        action: null,
+      },
+      "issues-disabled": {
+        title: "Issues are disabled",
+        body: "This repository has issues turned off. Its pull requests still work.",
         action: null,
       },
       "rate-limit": {
@@ -1028,7 +1293,7 @@ export default class PullRequests extends View {
         action: ["Retry", retry],
       },
       other: {
-        title: "Could not load pull requests",
+        title: "Could not load from GitHub",
         body: this.error?.message ?? "The GitHub CLI failed.",
         action: ["Retry", retry],
       },
@@ -1153,9 +1418,17 @@ export default class PullRequests extends View {
   footer(t, cx) {
     const data = this.data;
     if (!data) return null;
+    const showPrs = this.filter !== "issues";
+    const showIssues = this.filter !== "prs";
     const parts = [`Updated ${timeAgo(data.at)}`];
-    if (data.openCount) parts.push(`${data.openCount} open`);
-    if (data.truncated) parts.push("first 100");
+    if (showPrs && data.openCount) {
+      parts.push(`${data.openCount} PR${data.openCount === 1 ? "" : "s"}`);
+    }
+    if (showIssues && data.issueCount) {
+      parts.push(`${data.issueCount} issue${data.issueCount === 1 ? "" : "s"}`);
+    }
+    if (showPrs && data.truncated) parts.push("first 100 PRs");
+    if (showIssues && data.issuesTruncated) parts.push("first 100 issues");
     return h_flex()
       .h(28)
       .flex_none()

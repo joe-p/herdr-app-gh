@@ -299,6 +299,46 @@ const updatedAt = (pr) => Date.parse(pr?.updatedAt ?? "") || 0;
 const number = (pr) => Number(pr?.number) || 0;
 const newestFirst = (a, b) => updatedAt(b) - updatedAt(a) || number(b) - number(a);
 
+/** What the panel lists: pull requests and issues together, one, or the other. */
+export const FILTERS = ["both", "prs", "issues"];
+
+/**
+ * @param {unknown} value
+ * @returns {"both" | "prs" | "issues"}
+ */
+export function normalizeFilter(value) {
+  return FILTERS.includes(value) ? value : "both";
+}
+
+/**
+ * @param {any} issue
+ * @returns {"open" | "closed"}
+ */
+export function issueState(issue) {
+  return String(issue?.state ?? "").toUpperCase() === "CLOSED" ? "closed" : "open";
+}
+
+/**
+ * Label names on an issue, tolerating both `gh`'s objects and plain strings.
+ * @param {any} issue
+ * @returns {string[]}
+ */
+export function issueLabels(issue) {
+  const labels = Array.isArray(issue?.labels) ? issue.labels : [];
+  return labels
+    .map((label) => (typeof label === "string" ? label : label?.name))
+    .filter((name) => typeof name === "string" && name.length > 0);
+}
+
+/**
+ * Issues newest first, the way pull requests are ordered.
+ * @param {any[]} issues
+ * @returns {any[]}
+ */
+export function sortIssues(issues) {
+  return (Array.isArray(issues) ? issues : []).slice().sort(newestFirst);
+}
+
 /**
  * Splits the open list into the PR for this branch (if any) and everything
  * else. An open branch PR wins; a merged/closed one is used only when there is
@@ -401,10 +441,11 @@ export function ghPathFrom(text) {
 
 /**
  * @param {unknown} text
- * @returns {"auth" | "rate-limit" | "network" | "not-git" | "no-remote" | "not-pushed" | "other"}
+ * @returns {"auth" | "rate-limit" | "network" | "not-git" | "no-remote" | "not-pushed" | "issues-disabled" | "other"}
  */
 export function classifyGhFailure(text) {
   const value = String(text ?? "").toLowerCase();
+  if (/has disabled issues|issues are disabled|issues disabled/.test(value)) return "issues-disabled";
   if (
     /gh auth login|not logged in|not logged into|authentication required|bad credentials|http 401|requires authentication|token.*invalid|authentication failed/.test(
       value,

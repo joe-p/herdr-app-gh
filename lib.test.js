@@ -7,11 +7,15 @@ import {
   createdPrUrl,
   followCheckout,
   ghPathFrom,
+  issueLabels,
+  issueState,
   mergeStatus,
+  normalizeFilter,
   parseRemoteConfig,
   parseRemoteUrl,
   pickRemote,
   prState,
+  sortIssues,
   summarizeChecks,
   timeAgo,
   titleFromBranch,
@@ -197,6 +201,40 @@ describe("choosePrs", () => {
   });
 });
 
+describe("issues", () => {
+  test("the filter is one of both, prs or issues", () => {
+    expect(normalizeFilter("prs")).toBe("prs");
+    expect(normalizeFilter("issues")).toBe("issues");
+    expect(normalizeFilter("both")).toBe("both");
+    expect(normalizeFilter(null)).toBe("both");
+    expect(normalizeFilter("closed")).toBe("both");
+  });
+
+  test("issue state defaults to open", () => {
+    expect(issueState({ state: "OPEN" })).toBe("open");
+    expect(issueState({ state: "CLOSED" })).toBe("closed");
+    expect(issueState({})).toBe("open");
+  });
+
+  test("issue labels tolerate objects and strings", () => {
+    expect(issueLabels({ labels: [{ name: "bug" }, "docs", { name: "" }] })).toEqual([
+      "bug",
+      "docs",
+    ]);
+    expect(issueLabels({})).toEqual([]);
+  });
+
+  test("issues are sorted newest first without mutating the input", () => {
+    const input = [
+      { number: 1, updatedAt: "2026-01-01T00:00:00Z" },
+      { number: 3, updatedAt: "2026-01-03T00:00:00Z" },
+      { number: 2, updatedAt: "2026-01-02T00:00:00Z" },
+    ];
+    expect(sortIssues(input).map((issue) => issue.number)).toEqual([3, 2, 1]);
+    expect(input.map((issue) => issue.number)).toEqual([1, 3, 2]);
+  });
+});
+
 describe("labels and paths", () => {
   test("timeAgo rounds sensibly", () => {
     const now = Date.parse("2026-01-10T12:00:00Z");
@@ -230,6 +268,9 @@ describe("labels and paths", () => {
     );
     expect(classifyGhFailure("You must first push the current branch to a remote")).toBe(
       "not-pushed",
+    );
+    expect(classifyGhFailure("the 'owner/repo' repository has disabled issues")).toBe(
+      "issues-disabled",
     );
     expect(classifyGhFailure("something else")).toBe("other");
   });

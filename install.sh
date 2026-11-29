@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the GitHub pull request panel as a Herdr app mod.
+# Install the GitHub issues and pull request panel as a Herdr app mod.
 #
 #   ./install.sh                    copy the mod, add a right panel, bind cmd-shift-g
 #   ./install.sh --no-key           ...without touching keys.json
@@ -174,4 +174,4 @@ NODE
 fi
 
 herdr-app check "$dest"
-echo "done. Press the key to show the PR panel, or use the palette: \"GitHub pull requests\"."
+echo "done. Press the key to show the GitHub panel, or use the palette: \"GitHub issues & pull requests\"."

@@ -1,18 +1,22 @@
-# Herdr GitHub PRs
+# Herdr GitHub Issues & PRs
 
-A Herdr mod: a right-side panel with the pull requests for the repo and branch
-in the terminal you're looking at.
+A Herdr mod: a right-side panel with the open pull requests and issues for the
+repo in the terminal you're looking at.
 
 - **Follows the focused terminal** — switch tabs or spaces and the list follows
   that folder, machine and branch. The branch is read from the checkout itself,
   so a `git checkout` shows up in a couple of seconds (Herdr's own branch can
   trail one by half a minute), and clicking into the panel keeps the terminal it
   was following.
+- **Pull requests, issues, or both** — a three-way toggle above the list, saved
+  between restarts. Pull request rows keep their checks and mergeability;
+  issue rows show their author, labels and last update.
 - **Current branch first** — the branch's PR is pinned above the repo's open
-  PRs. If it has no open PR, a merged or closed one is shown instead.
-- **Status and mergeability at a glance** — every row shows the pull request's
-  state, its checks and whether GitHub would let it merge: mergeable, blocked,
-  behind, unstable or conflicts. Hover a badge for why.
+  PRs. If it has no open PR, a merged or closed one is shown instead. This
+  section only appears when pull requests are in the filter.
+- **Status and mergeability at a glance** — every PR row shows the pull
+  request's state, its checks and whether GitHub would let it merge: mergeable,
+  blocked, behind, unstable or conflicts. Hover a badge for why.
 - **Read-only, bar one button** — click a row to open it in the browser, or
   copy its link. The only thing it writes is a pull request for the current
   branch, made in the panel. It never checks out, merges or comments.
@@ -57,21 +61,24 @@ The layout edit is backed up once as `<layout>.json.bak-gh-prs`. Re-running the
 installer is safe and re-copies the mod. Herdr hot-reloads a real mod folder on
 save, but not the target of a symlinked one; that is why this installs a copy.
 
-The command palette has *GitHub pull requests* as a popup fallback, even
-without the panel or key.
+The command palette has *GitHub issues & pull requests* as a popup fallback,
+even without the panel or key.
 
 ## Use
 
 - **Key** — show/hide the panel (default `cmd-shift-g`).
-- **Click a row** — open the PR on github.com.
-- **The status line** — the dot is the state (open, draft, merged, closed). The
-  check glyph (✓ pass, ✕ fail, ● running) says how CI is going, and its hover
-  counts the checks. The merge chip is GitHub's own answer on merging: `mergeable` (green),
-  `blocked` and `conflicts` (red), or `behind` and `unstable` (yellow). Draft,
-  merged and closed rows have no merge chip, and neither does a pull request
-  GitHub is still calculating — `UNKNOWN` is common just after a push, and the
-  chip appears on the next refresh.
-- **⧉** — copy the PR link.
+- **Both / PRs / Issues** — what the list shows. The choice is remembered.
+- **Click a row** — open the pull request or issue on github.com.
+- **The status line** — on a PR, the dot is the state (open, draft, merged,
+  closed). The check glyph (✓ pass, ✕ fail, ● running) says how CI is going, and
+  its hover counts the checks. The merge chip is GitHub's own answer on merging:
+  `mergeable` (green), `blocked` and `conflicts` (red), or `behind` and
+  `unstable` (yellow). Draft, merged and closed rows have no merge chip, and
+  neither does a pull request GitHub is still calculating — `UNKNOWN` is common
+  just after a push, and the chip appears on the next refresh.
+- **Issue rows** — the dot marks the issue, and the line below lists the
+  author and up to two labels (hover for all of them).
+- **⧉** — copy the pull request or issue link.
 - **↻** — refresh now. The panel also refreshes when the repo or branch
   changes — a checkout is noticed within a couple of seconds — and once a minute
   while it is visible.
@@ -107,7 +114,9 @@ machine.
 ## Limits
 
 - GitHub only (github.com or a GitHub Enterprise host).
-- At most 100 open PRs per repo; the footer says when the list is capped.
+- GitHub: at most 100 open pull requests and 100 open issues per repo; the
+  footer says when either list is capped. If issues are disabled on the repo (or
+  the issue call fails), the issue section says so while PRs keep working.
 - Mergeability is GitHub's own computation, so it can lag a push by a few
   seconds, and asking for it makes the list call heavier on a busy repo.
 - No checkout, merge, review or comment actions — and no editing a PR once it
@@ -119,7 +128,7 @@ machine.
 ## Develop
 
 ```sh
-bun test                 # remote parsing, checks, PR selection, links
+bun test                 # remote parsing, checks, PR selection, issues, links
 herdr-app check .        # validates mod.json + main.js
 ./install.sh             # re-copy into Herdr after edits
 ```
