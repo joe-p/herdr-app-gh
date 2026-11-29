@@ -314,14 +314,15 @@ async function resolveRepo(cwd, on) {
 }
 
 /**
- * The live branch is normally in panes(); fall back to git for detached or
- * brand-new terminals. Detached HEAD has no branch to match a PR against.
+ * The branch HEAD points at in this checkout. Herdr's own branch (panes(),
+ * spaces()) can trail a `git checkout` by half a minute, so the panel asks git
+ * instead of trusting it. Detached HEAD, and a folder that is not a repository,
+ * have no branch to match a PR against.
  * @param {string} cwd
  * @param {string | null} on
- * @param {string | null | undefined} live
+ * @returns {Promise<string | null>}
  */
-async function resolveBranch(cwd, on, live) {
-  if (live && live !== "HEAD") return live;
+export async function currentBranch(cwd, on) {
   const result = await git(cwd, ["symbolic-ref", "--short", "-q", "HEAD"], on);
   return result.code === 0 ? result.stdout.trim() || null : null;
 }
@@ -418,16 +419,16 @@ function ghMessage(kind, purpose = "list") {
 }
 
 /**
- * @param {{ cwd: string | null, on: string | null, branch: string | null }} location
+ * @param {{ cwd: string | null, on: string | null }} location
  */
 async function loadPrsInner(location) {
   if (!location.cwd) {
     throw new GhError("location", "No folder to inspect.", "Open a terminal in a git repository.");
   }
-  log(`location: cwd=${location.cwd} on=${location.on ?? "local"} branch=${location.branch ?? "(none)"}`);
+  log(`location: cwd=${location.cwd} on=${location.on ?? "local"}`);
   const [remote, branch] = await Promise.all([
     resolveRepo(location.cwd, location.on),
-    resolveBranch(location.cwd, location.on, location.branch),
+    currentBranch(location.cwd, location.on),
   ]);
   log(`repo: ${remote.repoArg} (${remote.host}) branch: ${branch ?? "(detached)"}`);
 

@@ -30,39 +30,55 @@ import {
   theme,
   window,
 } from "herdr";
-import { copyText, createPr, defaultBranch, diagnostics, loadPrs, note, openExternal } from "./gh.js";
-import { prState, reviewLabel, summarizeChecks, timeAgo, titleFromBranch } from "./lib.js";
+import {
+  copyText,
+  createPr,
+  currentBranch,
+  defaultBranch,
+  diagnostics,
+  loadPrs,
+  note,
+  openExternal,
+} from "./gh.js";
+import {
+  followCheckout,
+  prState,
+  reviewLabel,
+  summarizeChecks,
+  timeAgo,
+  titleFromBranch,
+} from "./lib.js";
 
 const MOD = "gh-prs";
 const CACHE_MS = 60_000;
 const POLL_MS = 60_000;
+// Herdr's own branch trails a `git checkout`, so the panel reads HEAD itself.
+// Locally that is a few milliseconds; over ssh it is a round trip.
+const BRANCH_MS = 2_000;
+const REMOTE_BRANCH_MS = 30_000;
 
 /** Shared by the panel copy and the palette popup copy. */
 const cache = new Map();
 
 const message = (error) => String(error?.message ?? error ?? "Something went wrong.");
 
-/** The folder, machine and branch the focused terminal is looking at. */
+/** The last terminal the panel followed, shared by the panel and the palette
+ *  copy: a panel with the keyboard keeps showing what it was showing. */
+let seen = null;
+
+/** The folder and machine the focused terminal is looking at. */
 function location() {
-  const space = spaces().find((s) => s.active);
   const active = focused();
-  const pane = active?.pane ? panes().find((p) => p.pane === active.pane) : null;
-  const on =
-    active?.pane === null
-      ? active.terminal?.includes("/")
-        ? active.terminal.split("/")[0]
-        : null
-      : space?.machine ?? null;
-  return {
-    cwd: pane?.cwd || active?.cwd || space?.folder || null,
-    on: on ?? null,
-    // A focused layout terminal has no pane: let git read its branch instead of
-    // borrowing the space's first terminal, which may be another tab.
-    branch: pane?.branch || (active?.pane === null ? null : space?.branch) || null,
-  };
+  const all = spaces();
+  const space = all.find((s) => s.id === active?.space) ?? all.find((s) => s.active) ?? null;
+  const next = followCheckout({ space, focused: active, panes: panes(), seen });
+  if (next.terminal) seen = next;
+  return { cwd: next.cwd, on: next.on };
 }
 
-const locationKey = (loc) => JSON.stringify([loc.on ?? null, loc.cwd ?? null, loc.branch ?? null]);
+/** The branch is not part of this: it changes in place (a checkout) and the
+ *  branch poll reloads what it shows. */
+const locationKey = (loc) => JSON.stringify([loc.on ?? null, loc.cwd ?? null]);
 
 function findMod(node, name) {
   if (!node || typeof node !== "object") return null;
@@ -195,6 +211,8 @@ export default class PullRequests extends View {
     this.active = window()?.visible !== false;
     this.wasShown = this.shown();
     this.retryAt = 0;
+    this.branchAt = 0;
+    this.branchPoll = false;
     this.debug = false;
     this.form = null;
     if (checking()) return;
@@ -304,6 +322,8 @@ export default class PullRequests extends View {
       this.context = next;
       // A half-written pull request belongs to the branch it was started on.
       this.closeForm();
+      // A checkout may have happened while the panel was elsewhere.
+      this.branchAt = 0;
       const hit = cache.get(next.key);
       if (hit) {
         this.data = hit.data;
@@ -323,8 +343,44 @@ export default class PullRequests extends View {
     this.active = visible;
     if (!visible || !shown || this.loading || Date.now() < this.retryAt) return;
 
+    this.pollBranch(cx);
+
     const age = Date.now() - (this.data?.at ?? 0);
     if (age >= POLL_MS || ((!wasActive || !wasShown) && age > 10_000)) this.refresh(cx);
+  }
+
+  /** Herdr's own branch (panes(), spaces()) trails a `git checkout` by up to
+   *  half a minute, so read HEAD here and reload when it moved. This is what
+   *  makes the panel follow a checkout while it is sitting open. */
+  pollBranch(cx) {
+    if (this.branchPoll || this.loading) return;
+    const context = this.context;
+    if (!context?.cwd) return;
+    const interval = context.on ? REMOTE_BRANCH_MS : BRANCH_MS;
+    if (Date.now() - this.branchAt < interval) return;
+    this.branchPoll = true;
+    this.branchAt = Date.now();
+    cx.spawn(async (cx) => {
+      let branch = null;
+      let failed = false;
+      try {
+        branch = await currentBranch(context.cwd, context.on);
+      } catch {
+        failed = true;
+      }
+      this.branchPoll = false;
+      if (failed) {
+        // Out of reach: keep what is shown and ask again at the slower pace.
+        this.branchAt = Date.now() + REMOTE_BRANCH_MS;
+        return;
+      }
+      const same = this.context?.cwd === context.cwd && this.context?.on === context.on;
+      if (!same || branch === (this.data?.branch ?? null)) return;
+      this.closeForm(cx);
+      if (this.dataKey) cache.delete(this.dataKey);
+      this.refresh(cx, true);
+      cx.notify();
+    });
   }
 
   async openPr(pr) {
@@ -514,6 +570,7 @@ export default class PullRequests extends View {
     const next = this.contextNow();
     if (!this.context || next.key !== this.context.key) {
       this.context = next;
+      this.branchAt = 0;
       const hit = cache.get(next.key);
       if (hit) {
         this.data = hit.data;
@@ -552,7 +609,7 @@ export default class PullRequests extends View {
   header(t, cx) {
     const data = this.data;
     const remote = data?.remote;
-    const branch = data?.branch ?? this.context?.branch;
+    const branch = data?.branch;
     return h_flex()
       .h(52)
       .flex_none()
@@ -599,7 +656,7 @@ export default class PullRequests extends View {
               ),
           ),
       )
-      .child(iconButton(t, "gh-prs-refresh", "↻", () => this.refresh(cx, true)))
+      .child(iconButton(t, "gh-prs-refresh", "↻", (_event, cx) => this.refresh(cx, true)))
       .when(this.canDismiss(), (el) =>
         el.child(iconButton(t, "gh-prs-close", "×", () => this.dismiss())),
       );
@@ -609,7 +666,7 @@ export default class PullRequests extends View {
     if (this.form) return this.formView(t, cx);
     if (!this.data) {
       if (this.loading) return this.loadingState(t);
-      if (this.error) return this.errorState(t, cx);
+      if (this.error) return this.errorState(t);
       return this.loadingState(t);
     }
 
@@ -775,9 +832,13 @@ export default class PullRequests extends View {
           .child(
             form.busy
               ? disabledButton(t, "gh-prs-create-send", "Creating…", "Talking to GitHub…")
-              : textButton(t, "gh-prs-create-send", "Create pull request", () => this.submitForm(cx)),
+              : textButton(t, "gh-prs-create-send", "Create pull request", (_event, cx) =>
+                  this.submitForm(cx),
+                ),
           )
-          .child(plainButton(t, "gh-prs-create-cancel", "Cancel", () => this.closeForm(cx)))
+          .child(
+            plainButton(t, "gh-prs-create-cancel", "Cancel", (_event, cx) => this.closeForm(cx)),
+          )
           .child(div().flex_1())
           .child(
             div()
@@ -805,7 +866,7 @@ export default class PullRequests extends View {
     const blocker = this.createBlocker();
     const action =
       blocker === null
-        ? textButton(t, "gh-prs-create", "Create", () => this.openForm(cx))
+        ? textButton(t, "gh-prs-create", "Create", (_event, cx) => this.openForm(cx))
         : disabledButton(t, "gh-prs-create", "Create", blocker);
     return h_flex()
       .mx(2)
@@ -905,7 +966,9 @@ export default class PullRequests extends View {
       .child(div().text_size(11.5).child("Loading pull requests…"));
   }
 
-  errorState(t, cx) {
+  errorState(t) {
+    // Handlers must notify with the cx they are called with, never a render's.
+    const retry = (_event, cx) => this.refresh(cx, true);
     const kind = this.error?.kind ?? "other";
     const info = {
       "missing-gh": {
@@ -931,12 +994,12 @@ export default class PullRequests extends View {
       "rate-limit": {
         title: "GitHub rate limit reached",
         body: "Wait a few minutes, then refresh.",
-        action: ["Retry", () => this.refresh(cx, true)],
+        action: ["Retry", retry],
       },
       network: {
         title: "Could not reach GitHub",
         body: "Check your connection, then refresh.",
-        action: ["Retry", () => this.refresh(cx, true)],
+        action: ["Retry", retry],
       },
       location: {
         title: "No active folder",
@@ -946,12 +1009,12 @@ export default class PullRequests extends View {
       machine: {
         title: "Machine unreachable",
         body: "Herdr could not run git on the space's machine. Check the connection.",
-        action: ["Retry", () => this.refresh(cx, true)],
+        action: ["Retry", retry],
       },
       other: {
         title: "Could not load pull requests",
         body: this.error?.message ?? "The GitHub CLI failed.",
-        action: ["Retry", () => this.refresh(cx, true)],
+        action: ["Retry", retry],
       },
     }[kind] ?? null;
 
@@ -1066,7 +1129,7 @@ export default class PullRequests extends View {
           .text_color(t.blocked)
           .hover((s) => s.bg(t.hover))
           .on_mouse_down("left", (_event, cx) => cx.stop_propagation())
-          .on_click(() => this.refresh(cx, true))
+          .on_click((_event, cx) => this.refresh(cx, true))
           .child("Retry"),
       );
   }

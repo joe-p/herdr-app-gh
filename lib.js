@@ -5,7 +5,69 @@
  * @typedef {{ host: string, owner: string, repo: string, slug: string, repoArg: string, web: string }} Remote
  * @typedef {{ name: string, url: string, remote: Remote }} RemoteEntry
  * @typedef {{ label: string, kind: "pass" | "fail" | "pending" }} Review
+ * @typedef {{ space: string | null, tab: string | null, terminal: string | null, cwd: string | null, on: string | null }} Checkout
  */
+
+/** "vps/t7" is a terminal on vps; "t7" is one on this machine. */
+function machineOf(terminal) {
+  const value = String(terminal ?? "");
+  const slash = value.indexOf("/");
+  return slash > 0 ? value.slice(0, slash) : null;
+}
+
+/**
+ * A checkout, read from the terminal that is focused.
+ * @param {any} pane
+ * @param {any} focused
+ * @param {any} space
+ * @param {string} terminal
+ * @returns {Checkout}
+ */
+function checkoutOf(pane, focused, space, terminal) {
+  return {
+    space: focused?.space ?? space?.id ?? null,
+    tab: pane?.tab ?? focused?.tab ?? null,
+    terminal,
+    cwd: pane?.cwd ?? focused?.cwd ?? space?.folder ?? null,
+    on: machineOf(terminal) ?? space?.machine ?? null,
+  };
+}
+
+/**
+ * The checkout the panel follows: the focused terminal's folder and machine. A
+ * panel with the keyboard is not a terminal, so it keeps following the terminal
+ * it was on (same space and tab), then that tab's first terminal, then the
+ * space's folder — never another terminal's folder.
+ *
+ * Herdr reports a focused layout terminal block with no pane, so the folder and
+ * the machine come from the terminal it names there.
+ * @param {{ space?: any, focused?: any, panes?: any[], seen?: Checkout | null }} [input]
+ * @returns {Checkout}
+ */
+export function followCheckout({ space = null, focused = null, panes = [], seen = null } = {}) {
+  const list = Array.isArray(panes) ? panes : [];
+  const pane = focused?.pane ? list.find((p) => p.pane === focused.pane) ?? null : null;
+  // A mod pane (the panel itself, Files) has no terminal of its own to follow.
+  const terminal = pane?.terminal ?? focused?.terminal ?? null;
+  if (terminal) return checkoutOf(pane, focused, space, terminal);
+
+  const samePlace =
+    (!focused?.space || seen?.space === focused.space) &&
+    (!focused?.tab || seen?.tab === focused.tab);
+  if (seen?.cwd && samePlace) return seen;
+
+  // A tab whose only pane is a mod still has the tab's terminals to follow.
+  const inTab = focused?.tab ? list.find((p) => p.terminal && p.tab === focused.tab) : null;
+  if (inTab) return checkoutOf(inTab, focused, space, inTab.terminal);
+
+  return {
+    space: focused?.space ?? space?.id ?? null,
+    tab: focused?.tab ?? null,
+    terminal: null,
+    cwd: space?.folder ?? null,
+    on: space?.machine ?? null,
+  };
+}
 
 /** The web host used by the GitHub CLI for `--repo`. github.com takes owner/repo;
  *  every other host is HOST/OWNER/REPO. */

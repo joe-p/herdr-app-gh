@@ -4,6 +4,7 @@ import {
   classifyGhFailure,
   createPrArgs,
   createdPrUrl,
+  followCheckout,
   ghPathFrom,
   parseRemoteConfig,
   parseRemoteUrl,
@@ -222,5 +223,101 @@ describe("creating a pull request", () => {
       "https://github.com/owner/repo/pull/12",
     );
     expect(createdPrUrl("Creating pull request for feature into main\n")).toBeNull();
+  });
+});
+
+describe("followCheckout", () => {
+  const space = { id: "s1", folder: "/start", machine: null };
+  const pane = (over) => ({
+    pane: "p1",
+    terminal: "t1",
+    tab: "tab1",
+    cwd: "/repo",
+    branch: "feat/x",
+    ...over,
+  });
+  const focusedTerminal = (over = {}) => ({
+    space: "s1",
+    tab: "tab1",
+    pane: "p1",
+    terminal: "t1",
+    cwd: "/repo",
+    ...over,
+  });
+
+  test("follows the focused terminal's folder and machine", () => {
+    expect(followCheckout({ space, focused: focusedTerminal(), panes: [pane()] })).toEqual({
+      space: "s1",
+      tab: "tab1",
+      terminal: "t1",
+      cwd: "/repo",
+      on: null,
+    });
+  });
+
+  test("a layout terminal block has no pane: its folder comes from that terminal", () => {
+    const focused = focusedTerminal({ pane: null, terminal: "t2", cwd: "/worktree" });
+    const panes = [
+      // The terminal this space shows first is another one, and another branch.
+      pane({ pane: "p1", terminal: "t1", tab: "tab1", branch: "main" }),
+      pane({ pane: "p2", terminal: "t2", tab: "tab1", cwd: "/worktree", branch: "fix/y" }),
+    ];
+    expect(followCheckout({ space, focused, panes })).toEqual({
+      space: "s1",
+      tab: "tab1",
+      terminal: "t2",
+      cwd: "/worktree",
+      on: null,
+    });
+  });
+
+  test("a remote terminal's machine comes from its address, else the space's", () => {
+    const remote = focusedTerminal({ terminal: "vps/t7" });
+    const remotePane = pane({ terminal: "vps/t7" });
+    expect(followCheckout({ space, focused: remote, panes: [remotePane] }).on).toBe("vps");
+    const onVps = { ...space, machine: "vps" };
+    expect(followCheckout({ space: onVps, focused: focusedTerminal(), panes: [pane()] }).on).toBe(
+      "vps",
+    );
+  });
+
+  test("a focused mod pane keeps the terminal the panel was on", () => {
+    const seen = { space: "s1", tab: "tab1", terminal: "t1", cwd: "/repo", on: null };
+    const focused = { space: "s1", tab: "tab1", pane: "mod1", terminal: null, cwd: null };
+    const panes = [pane(), { pane: "mod1", mod: "gh-prs", tab: "tab1", cwd: null, branch: null }];
+    expect(followCheckout({ space, focused, panes, seen })).toBe(seen);
+  });
+
+  test("without a terminal yet, a mod follows its tab's first terminal", () => {
+    const focused = { space: "s1", tab: "tab2", pane: "mod1", terminal: null, cwd: null };
+    const panes = [
+      pane({ pane: "p1", terminal: "t1", tab: "tab1", branch: "main" }),
+      pane({ pane: "p2", terminal: "t2", tab: "tab2", branch: "fix/y" }),
+      { pane: "mod1", mod: "gh-prs", tab: "tab2", cwd: null, branch: null },
+    ];
+    expect(followCheckout({ space, focused, panes })).toEqual({
+      space: "s1",
+      tab: "tab2",
+      terminal: "t2",
+      cwd: "/repo",
+      on: null,
+    });
+  });
+
+  test("a seen terminal in another tab does not answer for this one", () => {
+    const seen = { space: "s1", tab: "tab1", terminal: "t1", cwd: "/repo", on: null };
+    const focused = { space: "s1", tab: "tab2", pane: null, terminal: null, cwd: null };
+    const panes = [pane({ pane: "p2", terminal: "t2", tab: "tab2", branch: "fix/y" })];
+    expect(followCheckout({ space, focused, panes, seen }).cwd).toBe("/repo");
+  });
+
+  test("with no terminal and no tab, falls back to the space's folder", () => {
+    expect(followCheckout({ space, focused: null, panes: [] })).toEqual({
+      space: "s1",
+      tab: null,
+      terminal: null,
+      cwd: "/start",
+      on: null,
+    });
   });
 });
