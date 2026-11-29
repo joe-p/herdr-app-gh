@@ -4,7 +4,6 @@
 /**
  * @typedef {{ host: string, owner: string, repo: string, slug: string, repoArg: string, web: string }} Remote
  * @typedef {{ name: string, url: string, remote: Remote }} RemoteEntry
- * @typedef {{ label: string, kind: "pass" | "fail" | "pending" }} Review
  * @typedef {{ space: string | null, tab: string | null, terminal: string | null, cwd: string | null, on: string | null }} Checkout
  */
 
@@ -160,57 +159,129 @@ export function pickRemote(entries) {
   return entries[0].remote;
 }
 
-/** "fail" if anything failed, "pending" if anything is still running, else "pass". */
-/**
+const FAIL_STATES = new Set([
+  "FAILURE",
+  "FAILED",
+  "CANCELLED",
+  "CANCELED",
+  "TIMED_OUT",
+  "ACTION_REQUIRED",
+  "ERROR",
+  "STARTUP_FAILURE",
+]);
+const PENDING_STATES = new Set([
+  "PENDING",
+  "QUEUED",
+  "IN_PROGRESS",
+  "WAITING",
+  "REQUESTED",
+  "EXPECTED",
+]);
+
+/** One check run or status context, as one of three outcomes. */
+function checkKind(item) {
+  const raw = item?.conclusion ?? item?.state ?? item?.status ?? "";
+  const value = String(raw).toUpperCase();
+  if (FAIL_STATES.has(value)) return "fail";
+  if (!value || PENDING_STATES.has(value)) return "pending";
+  return "pass";
+}
+
+/** "fail" if anything failed, "pending" if anything is still running, else "pass".
  * @param {unknown} rollup
  * @returns {"pass" | "fail" | "pending" | null}
  */
 export function summarizeChecks(rollup) {
   const items = Array.isArray(rollup) ? rollup : [];
   if (!items.length) return null;
-  const fail = new Set([
-    "FAILURE",
-    "FAILED",
-    "CANCELLED",
-    "CANCELED",
-    "TIMED_OUT",
-    "ACTION_REQUIRED",
-    "ERROR",
-    "STARTUP_FAILURE",
-  ]);
-  const pending = new Set([
-    "PENDING",
-    "QUEUED",
-    "IN_PROGRESS",
-    "WAITING",
-    "REQUESTED",
-    "EXPECTED",
-  ]);
   let state = "pass";
   for (const item of items) {
-    const raw = item?.conclusion ?? item?.state ?? item?.status ?? "";
-    const value = String(raw).toUpperCase();
-    if (fail.has(value)) return "fail";
-    if (!value || pending.has(value)) state = "pending";
+    const kind = checkKind(item);
+    if (kind === "fail") return "fail";
+    if (kind === "pending") state = "pending";
   }
   return state;
 }
 
 /**
- * @param {unknown} decision
- * @returns {Review | null}
+ * Per-result tallies for the same rollup, so a badge can explain itself on
+ * hover instead of only turning red.
+ * @param {unknown} rollup
+ * @returns {{ total: number, passed: number, failed: number, pending: number }}
  */
-export function reviewLabel(decision) {
-  switch (String(decision ?? "").toUpperCase()) {
-    case "APPROVED":
-      return { label: "approved", kind: "pass" };
-    case "CHANGES_REQUESTED":
-      return { label: "changes", kind: "fail" };
-    case "REVIEW_REQUIRED":
-      return { label: "review", kind: "pending" };
-    default:
-      return null;
+export function checkCounts(rollup) {
+  const items = Array.isArray(rollup) ? rollup : [];
+  const counts = { total: items.length, passed: 0, failed: 0, pending: 0 };
+  for (const item of items) {
+    const kind = checkKind(item);
+    if (kind === "fail") counts.failed++;
+    else if (kind === "pending") counts.pending++;
+    else counts.passed++;
   }
+  return counts;
+}
+
+/**
+ * GitHub's merge verdict for a pull request. `mergeable` only says whether the
+ * branch conflicts; `mergeStateStatus` adds the branch protection verdict, so
+ * both are read and conflicts win over everything else. UNKNOWN is common right
+ * after a push while GitHub computes the merge, and is shown as no badge rather
+ * than guessed at.
+ *
+ * @typedef {{ label: string, kind: "pass" | "fail" | "pending", detail: string }} Merge
+ * @param {any} pr
+ * @returns {Merge | null}
+ */
+export function mergeStatus(pr) {
+  const open = String(pr?.state ?? "OPEN").toUpperCase() === "OPEN" && !pr?.isDraft;
+  if (!open) return null;
+  const mergeable = String(pr?.mergeable ?? "").toUpperCase();
+  const mergeState = String(pr?.mergeStateStatus ?? "").toUpperCase();
+
+  if (mergeable === "CONFLICTING" || mergeState === "DIRTY") {
+    return {
+      label: "conflicts",
+      kind: "fail",
+      detail: "This branch conflicts with its base branch; resolve the conflicts before merging.",
+    };
+  }
+  switch (mergeState) {
+    case "BLOCKED":
+      return {
+        label: "blocked",
+        kind: "fail",
+        detail: "GitHub blocks the merge: required reviews or checks are not satisfied yet.",
+      };
+    case "BEHIND":
+      return {
+        label: "behind",
+        kind: "pending",
+        detail: "The base branch has newer commits; update this branch before merging.",
+      };
+    case "UNSTABLE":
+      return {
+        label: "unstable",
+        kind: "pending",
+        detail: "Checks are failing or still running, but none that GitHub requires to merge.",
+      };
+    case "CLEAN":
+    case "HAS_HOOKS":
+      return {
+        label: "mergeable",
+        kind: "pass",
+        detail: "No conflicts, and GitHub's merge requirements are met.",
+      };
+    default:
+      break;
+  }
+  if (mergeable === "MERGEABLE" && !mergeState) {
+    return {
+      label: "mergeable",
+      kind: "pass",
+      detail: "GitHub reports no conflicts with the base branch.",
+    };
+  }
+  return null;
 }
 
 /**

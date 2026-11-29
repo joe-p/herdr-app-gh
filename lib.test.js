@@ -1,16 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import {
+  checkCounts,
   choosePrs,
   classifyGhFailure,
   createPrArgs,
   createdPrUrl,
   followCheckout,
   ghPathFrom,
+  mergeStatus,
   parseRemoteConfig,
   parseRemoteUrl,
   pickRemote,
   prState,
-  reviewLabel,
   summarizeChecks,
   timeAgo,
   titleFromBranch,
@@ -77,7 +78,7 @@ describe("remote selection", () => {
   });
 });
 
-describe("checks and reviews", () => {
+describe("checks", () => {
   test("no checks is null", () => {
     expect(summarizeChecks(null)).toBeNull();
     expect(summarizeChecks([])).toBeNull();
@@ -99,18 +100,64 @@ describe("checks and reviews", () => {
     expect(summarizeChecks([{ state: "PENDING" }])).toBe("pending");
   });
 
-  test("reviews map to display badges", () => {
-    expect(reviewLabel("APPROVED")).toEqual({ label: "approved", kind: "pass" });
-    expect(reviewLabel("CHANGES_REQUESTED")).toEqual({ label: "changes", kind: "fail" });
-    expect(reviewLabel("REVIEW_REQUIRED")).toEqual({ label: "review", kind: "pending" });
-    expect(reviewLabel(null)).toBeNull();
-  });
-
   test("PR state distinguishes draft from open", () => {
     expect(prState({ state: "OPEN", isDraft: true })).toBe("draft");
     expect(prState({ state: "OPEN" })).toBe("open");
     expect(prState({ state: "MERGED" })).toBe("merged");
     expect(prState({ state: "CLOSED" })).toBe("closed");
+  });
+
+  test("counts checks by result", () => {
+    expect(checkCounts(null)).toEqual({ total: 0, passed: 0, failed: 0, pending: 0 });
+    expect(
+      checkCounts([
+        { conclusion: "SUCCESS" },
+        { conclusion: "SKIPPED" },
+        { status: "IN_PROGRESS" },
+        { conclusion: "FAILURE" },
+        { state: "PENDING" },
+      ]),
+    ).toEqual({ total: 5, passed: 2, failed: 1, pending: 2 });
+  });
+});
+
+describe("mergeability", () => {
+  test("clean and hooks are mergeable", () => {
+    expect(mergeStatus({ state: "OPEN", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN" })).toEqual({
+      label: "mergeable",
+      kind: "pass",
+      detail: expect.any(String),
+    });
+    expect(mergeStatus({ state: "OPEN", mergeStateStatus: "HAS_HOOKS" })?.label).toBe("mergeable");
+  });
+
+  test("conflicts beat every other verdict", () => {
+    expect(
+      mergeStatus({ state: "OPEN", mergeable: "CONFLICTING", mergeStateStatus: "CLEAN" })?.label,
+    ).toBe("conflicts");
+    expect(mergeStatus({ state: "OPEN", mergeStateStatus: "DIRTY" })?.kind).toBe("fail");
+  });
+
+  test("blocked and conflicts cannot merge; behind and unstable wait", () => {
+    expect(mergeStatus({ state: "OPEN", mergeable: "MERGEABLE", mergeStateStatus: "BLOCKED" })).toMatchObject(
+      { label: "blocked", kind: "fail" },
+    );
+    for (const [state, label] of [
+      ["BEHIND", "behind"],
+      ["UNSTABLE", "unstable"],
+    ]) {
+      const merge = mergeStatus({ state: "OPEN", mergeable: "MERGEABLE", mergeStateStatus: state });
+      expect(merge?.label).toBe(label);
+      expect(merge?.kind).toBe("pending");
+    }
+  });
+
+  test("unknown, drafts and finished PRs show nothing", () => {
+    expect(mergeStatus({ state: "OPEN", mergeable: "UNKNOWN", mergeStateStatus: "UNKNOWN" })).toBeNull();
+    expect(mergeStatus({ state: "OPEN", mergeable: "MERGEABLE", mergeStateStatus: "UNKNOWN" })).toBeNull();
+    expect(mergeStatus({ state: "OPEN", isDraft: true, mergeable: "MERGEABLE" })).toBeNull();
+    expect(mergeStatus({ state: "MERGED", mergeStateStatus: "CLEAN" })).toBeNull();
+    expect(mergeStatus({ state: "CLOSED", mergeStateStatus: "CLEAN" })).toBeNull();
   });
 });
 

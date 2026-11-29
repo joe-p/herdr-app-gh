@@ -41,9 +41,10 @@ import {
   openExternal,
 } from "./gh.js";
 import {
+  checkCounts,
   followCheckout,
+  mergeStatus,
   prState,
-  reviewLabel,
   summarizeChecks,
   timeAgo,
   titleFromBranch,
@@ -117,15 +118,29 @@ function chip(t, label, color) {
     .child(label);
 }
 
-function checkBadge(t, state) {
-  const glyph = state === "pass" ? "✓" : state === "fail" ? "✕" : "●";
-  const color = state === "pass" ? t.done : state === "fail" ? t.blocked : t.working;
-  return div().flex_none().text_size(11).text_color(color).child(glyph);
+function checksTooltip(state, counts) {
+  if (!counts?.total) return null;
+  if (state === "fail") return `${counts.failed} of ${counts.total} checks failing`;
+  if (state === "pending") return `${counts.pending} of ${counts.total} checks still running`;
+  return `${counts.total} checks passing`;
 }
 
-function reviewBadge(t, review) {
-  const color = review.kind === "pass" ? t.done : review.kind === "fail" ? t.blocked : t.working;
-  return chip(t, review.label, color);
+function checkBadge(t, state, counts) {
+  const glyph = state === "pass" ? "✓" : state === "fail" ? "✕" : "●";
+  const color = state === "pass" ? t.done : state === "fail" ? t.blocked : t.working;
+  const detail = checksTooltip(state, counts);
+  return div()
+    .flex_none()
+    .text_size(11)
+    .text_color(color)
+    .when(Boolean(detail), (el) => el.tooltip(detail))
+    .child(glyph);
+}
+
+/** GitHub's verdict on merging this pull request, explained on hover. */
+function mergeBadge(t, merge) {
+  const color = merge.kind === "pass" ? t.done : merge.kind === "fail" ? t.blocked : t.working;
+  return chip(t, merge.label, color).tooltip(merge.detail);
 }
 
 /** A small borderless button for the header. */
@@ -216,7 +231,7 @@ export default class PullRequests extends View {
     this.debug = false;
     this.form = null;
     if (checking()) return;
-    note("panel init: gh-prs diagnostics build 2");
+    note("panel init: gh-prs diagnostics build 3");
     this.refresh(cx);
     cx.timer.every(1000, (cx) => this.tick(cx));
   }
@@ -890,7 +905,8 @@ export default class PullRequests extends View {
   prRow(pr, t, pinned, cx) {
     const state = prState(pr);
     const check = summarizeChecks(pr.statusCheckRollup);
-    const review = reviewLabel(pr.reviewDecision);
+    const counts = checkCounts(pr.statusCheckRollup);
+    const merge = mergeStatus(pr);
     const author = pr.author?.login ? `@${pr.author.login}` : "";
     const color = stateColor(t, state);
     return v_flex()
@@ -930,8 +946,8 @@ export default class PullRequests extends View {
           .when(Boolean(pr.isCrossRepository), (el) => el.child(chip(t, "fork", t.muted)))
           .when(state !== "open", (el) => el.child(chip(t, state, color)))
           .child(div().flex_1())
-          .when(Boolean(check), (el) => el.child(checkBadge(t, check)))
-          .when(Boolean(review), (el) => el.child(reviewBadge(t, review)))
+          .when(Boolean(check), (el) => el.child(checkBadge(t, check, counts)))
+          .when(Boolean(merge), (el) => el.child(mergeBadge(t, merge)))
           .child(div().flex_none().child(timeAgo(pr.updatedAt)))
           .child(
             h_flex()

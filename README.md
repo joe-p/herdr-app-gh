@@ -10,6 +10,9 @@ in the terminal you're looking at.
   was following.
 - **Current branch first** — the branch's PR is pinned above the repo's open
   PRs. If it has no open PR, a merged or closed one is shown instead.
+- **Status and mergeability at a glance** — every row shows the pull request's
+  state, its checks and whether GitHub would let it merge: mergeable, blocked,
+  behind, unstable or conflicts. Hover a badge for why.
 - **Read-only, bar one button** — click a row to open it in the browser, or
   copy its link. The only thing it writes is a pull request for the current
   branch, made in the panel. It never checks out, merges or comments.
@@ -61,6 +64,13 @@ without the panel or key.
 
 - **Key** — show/hide the panel (default `cmd-shift-g`).
 - **Click a row** — open the PR on github.com.
+- **The status line** — the dot is the state (open, draft, merged, closed). The
+  check glyph (✓ pass, ✕ fail, ● running) says how CI is going, and its hover
+  counts the checks. The merge chip is GitHub's own answer on merging: `mergeable` (green),
+  `blocked` and `conflicts` (red), or `behind` and `unstable` (yellow). Draft,
+  merged and closed rows have no merge chip, and neither does a pull request
+  GitHub is still calculating — `UNKNOWN` is common just after a push, and the
+  chip appears on the next refresh.
 - **⧉** — copy the PR link.
 - **↻** — refresh now. The panel also refreshes when the repo or branch
   changes — a checkout is noticed within a couple of seconds — and once a minute
@@ -98,6 +108,8 @@ machine.
 
 - GitHub only (github.com or a GitHub Enterprise host).
 - At most 100 open PRs per repo; the footer says when the list is capped.
+- Mergeability is GitHub's own computation, so it can lag a push by a few
+  seconds, and asking for it makes the list call heavier on a busy repo.
 - No checkout, merge, review or comment actions — and no editing a PR once it
   exists.
 - Creating needs the branch's checkout on the machine running Herdr.

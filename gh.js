@@ -23,12 +23,20 @@ const FIELDS = [
   "headRefName",
   "baseRefName",
   "author",
-  "reviewDecision",
   "statusCheckRollup",
+  "mergeable",
+  "mergeStateStatus",
   "updatedAt",
   "isCrossRepository",
-].join(",");
+];
+/** For the fallback `--state all` call: merged and closed rows show no merge
+ *  verdict, and mergeability makes GitHub compute a merge for every PR. */
+const FIELDS_WITHOUT_MERGE = FIELDS.filter(
+  (field) => field !== "mergeable" && field !== "mergeStateStatus",
+);
 const GH_TIMEOUT = 20_000;
+/** A list of 100 PRs with mergeability asks GitHub to compute 100 merges. */
+const LIST_TIMEOUT = 30_000;
 const GIT_TIMEOUT = 10_000;
 const REPO_TTL = 5 * 60_000;
 
@@ -345,6 +353,7 @@ async function ghExec(args, options = {}, retried = false) {
   }
 
   log(`gh ${args.slice(0, 5).join(" ")}${args.length > 5 ? " …" : ""}`);
+  const started = Date.now();
   let result;
   try {
     // No `on`: this is the entire point. gh and its login live here.
@@ -352,7 +361,7 @@ async function ghExec(args, options = {}, retried = false) {
       cwd: options.cwd,
       timeout: options.timeout ?? GH_TIMEOUT,
     });
-    log(`gh exit ${result.code}`);
+    log(`gh exit ${result.code} in ${Date.now() - started}ms`);
   } catch (error) {
     const detail = textOf(error);
     if (!retried && ghExecutable !== "gh" && /no such file|not found|enoent/i.test(detail)) {
@@ -380,10 +389,11 @@ async function ghExec(args, options = {}, retried = false) {
 
 /**
  * @param {string[]} args
+ * @param {{ timeout?: number, cwd?: string }} [options]
  * @returns {Promise<any[]>}
  */
-async function gh(args) {
-  const result = await ghExec(args);
+async function gh(args, options = {}) {
+  const result = await ghExec(args, options);
   try {
     const value = JSON.parse(result.stdout || "[]");
     if (!Array.isArray(value)) throw new Error("expected a list");
@@ -432,13 +442,15 @@ async function loadPrsInner(location) {
   ]);
   log(`repo: ${remote.repoArg} (${remote.host}) branch: ${branch ?? "(detached)"}`);
 
-  const base = ["pr", "list", "--repo", remote.repoArg, "--json", FIELDS, "--limit", "100"];
-  const open = await gh([...base, "--state", "open"]);
+  const base = ["pr", "list", "--repo", remote.repoArg, "--limit", "100"];
+  const open = await gh([...base, "--json", FIELDS.join(","), "--state", "open"], {
+    timeout: LIST_TIMEOUT,
+  });
   let all = open;
   if (branch && !open.some((pr) => pr?.headRefName === branch)) {
     // The branch's PR may already be merged or closed. Only pay for this call
     // when the open list did not already answer the question.
-    all = await gh([...base, "--state", "all"]);
+    all = await gh([...base, "--json", FIELDS_WITHOUT_MERGE.join(","), "--state", "all"]);
   }
   const { pinned, others } = choosePrs(open, all, branch);
   return {
