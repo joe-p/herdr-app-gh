@@ -1,24 +1,29 @@
 #!/usr/bin/env bash
 # Install the GitHub issues and pull request panel as a Herdr app mod.
 #
-#   ./install.sh                    copy the mod, add a right panel, bind cmd-shift-g
+# Clone this repo into the Herdr mods folder first, then run the script:
+#
+#   git clone https://github.com/joe-p/herdr-app-gh ~/.config/herdr-app/mods/gh-prs
+#   ~/.config/herdr-app/mods/gh-prs/install.sh
+#
+#   ./install.sh                    add a right panel, bind cmd-shift-g
 #   ./install.sh --no-key           ...without touching keys.json
 #   ./install.sh --no-layout        ...without touching the layout
 #   GH_PRS_KEY=cmd-shift-r ./install.sh
 #   GH_PRS_LAYOUT=my-layout ./install.sh
 #
-# The layout gets a hidden "gh-prs" block beside the existing right panel.
-# The key runs layout.toggle, an app command, so it also opens the panel the
-# first time (when the mod has not started yet). Re-run after pulling changes;
-# it is idempotent.
-#
-# The mod is copied into the mods folder, not symlinked: Herdr hot-reloads a
-# real mod folder on save, but not the target of a symlinked folder.
+# This script does not copy or symlink anything: the checkout in the mods
+# folder is the mod, and Herdr hot-reloads it on save. The layout gets a hidden
+# block beside the existing right panel. The key runs layout.toggle, an app
+# command, so it also opens the panel the first time (when the mod has not
+# started yet). Re-run after pulling changes; it is idempotent.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 app_home="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
-dest="$app_home/mods/gh-prs"
+mods_dir="$app_home/mods"
+mod_name="$(basename "$here")"
+dest="$here"
 key="${GH_PRS_KEY:-cmd-shift-g}"
 layout_name="${GH_PRS_LAYOUT:-main}"
 no_key=0
@@ -29,7 +34,7 @@ for arg in "$@"; do
     --no-key) no_key=1 ;;
     --no-layout) no_layout=1 ;;
     -h|--help)
-      sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -51,33 +56,36 @@ if ! command -v node >/dev/null 2>&1; then
   echo "error: node is required to update the layout and keymap." >&2
   exit 1
 fi
-
-mkdir -p "$app_home/mods"
-if [ -L "$dest" ]; then
-  rm "$dest"
-  echo "replaced symlink $dest with a real folder"
-fi
-if [ -e "$dest" ] && [ ! -d "$dest" ]; then
-  echo "error: $dest exists and is not a directory. Move it aside, then re-run." >&2
+if [ -L "$here" ]; then
+  echo "error: $here is a symlink. Clone the repo directly into $mods_dir so Herdr can hot-reload it." >&2
   exit 1
 fi
-mkdir -p "$dest"
-for file in main.js gh.js lib.js mod.json copy.svg; do
-  cp "$here/$file" "$dest/$file"
-done
-echo "copied runtime files to $dest"
+if [ ! -f "$here/mod.json" ]; then
+  echo "error: $here/mod.json is missing; run this script from the mod checkout." >&2
+  exit 1
+fi
+case "$here" in
+  "$mods_dir"/*) ;;
+  *)
+    echo "error: this checkout is not in $mods_dir." >&2
+    echo "Clone it there first, then re-run:" >&2
+    echo "  git clone https://github.com/joe-p/herdr-app-gh \"$mods_dir/gh-prs\"" >&2
+    exit 1
+    ;;
+  esac
+echo "using the mod checkout at $dest"
 
-node_id="gh-prs"
+node_id="$mod_name"
 layout_file="$app_home/layouts/$layout_name.json"
 if [ "$no_layout" -eq 0 ]; then
   if [ ! -f "$layout_file" ]; then
     echo "error: $layout_file does not exist. Set GH_PRS_LAYOUT, or use --no-layout." >&2
     exit 1
   fi
-  node_id="$(node - "$layout_file" <<'NODE'
+  node_id="$(node - "$layout_file" "$mod_name" <<'NODE'
 const fs = require("fs");
 const file = process.argv[2];
-const mod = "gh-prs";
+const mod = process.argv[3];
 const root = JSON.parse(fs.readFileSync(file, "utf8"));
 
 function find(node, predicate) {
@@ -111,7 +119,7 @@ const workBody =
 if (!workBody || !Array.isArray(workBody.children)) {
   console.error(
     `Could not find a row with the right panel (id "panel") in ${file}. ` +
-      "Add the gh-prs block by hand, or re-run with --no-layout.",
+      `Add the ${mod} block by hand, or re-run with --no-layout.`,
   );
   process.exit(2);
 }
@@ -129,9 +137,9 @@ const block = {
 if (panelAt >= 0) workBody.children.splice(panelAt + 1, 0, block);
 else workBody.children.push(block);
 
-const backup = `${file}.bak-gh-prs`;
+const backup = `${file}.bak-${mod}`;
 if (!fs.existsSync(backup)) fs.copyFileSync(file, backup);
-const temporary = `${file}.tmp-gh-prs`;
+const temporary = `${file}.tmp-${mod}`;
 fs.writeFileSync(temporary, `${JSON.stringify(root, null, 2)}\n`);
 fs.renameSync(temporary, file);
 console.log(block.id);

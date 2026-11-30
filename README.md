@@ -43,23 +43,31 @@ Herdr starts with.
 
 ## Install
 
+Clone the repo straight into the Herdr mods folder, then run its installer:
+
 ```sh
-./install.sh                 # symlink + right panel + cmd-shift-g
+git clone https://github.com/joe-p/herdr-app-gh ~/.config/herdr-app/mods/gh-prs
+~/.config/herdr-app/mods/gh-prs/install.sh   # right panel + cmd-shift-g
+```
+
+Options:
+
+```sh
 ./install.sh --no-key        # ...without touching keys.json
 ./install.sh --no-layout     # ...without touching layouts/main.json
 GH_PRS_KEY=cmd-shift-r ./install.sh
 GH_PRS_LAYOUT=my-layout ./install.sh
 ```
 
-The installer copies the runtime files into
-`~/.config/herdr-app/mods/gh-prs` (a real folder, not a symlink), adds a hidden
-`gh-prs` block beside the existing right panel in the chosen layout, and binds
-the key to `layout.toggle {id: "gh-prs"}`. Because the key runs an app command,
-it also opens the panel the first time, before the mod has started.
+The installer adds a hidden block beside the existing right panel in the chosen
+layout, and binds the key to `layout.toggle {id: "<mod folder name>"}`. Because
+the key runs an app command, it also opens the panel the first time, before the
+mod has started.
 
-The layout edit is backed up once as `<layout>.json.bak-gh-prs`. Re-running the
-installer is safe and re-copies the mod. Herdr hot-reloads a real mod folder on
-save, but not the target of a symlinked one; that is why this installs a copy.
+The script does not copy or symlink anything; the checkout is the mod, so Herdr
+hot-reloads it on save and `git pull` is all it takes to update. The layout edit
+is backed up once as `<layout>.json.bak-gh-prs`, and re-running the installer is
+safe.
 
 The command palette has *GitHub issues & pull requests* as a popup fallback,
 even without the panel or key.
@@ -130,7 +138,7 @@ machine.
 ```sh
 bun test                 # remote parsing, checks, PR selection, issues, links
 herdr-app check .        # validates mod.json + main.js
-./install.sh             # re-copy into Herdr after edits
+./install.sh             # re-apply layout and key after edits
 ```
 
 While developing, the panel has a `debug` link in its footer and always shows
